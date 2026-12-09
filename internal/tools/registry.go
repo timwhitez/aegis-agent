@@ -3227,8 +3227,10 @@ func defRequestUserInput() Definition {
 					}
 					return errorResult("request_user_input", stateErr), nil
 				}
-				state.Status = session.StatusAwaitingInput
-				state.Phase = "plan_input"
+				if !isChildSession || execCtx.PlanInputResponder == nil {
+					state.Status = session.StatusAwaitingInput
+					state.Phase = "plan_input"
+				}
 				if err := execCtx.Store.SaveState(execCtx.SessionID, state); err != nil {
 					if rollbackErr := execCtx.Store.RestorePlanModeSnapshot(execCtx.SessionID, previousPendingPlanMode); rollbackErr != nil {
 						return errorResult("request_user_input", fmt.Errorf("restore plan mode after state save error %v: %w", err, rollbackErr)), nil
@@ -3250,23 +3252,21 @@ func defRequestUserInput() Definition {
 			if err != nil || preparedResult.Name != "" {
 				return preparedResult, err
 			}
-			if isChildSession {
+			if isChildSession && execCtx.PlanInputResponder == nil {
 				if currentState, stateErr := execCtx.Store.LoadState(execCtx.SessionID); stateErr == nil {
 					_, _, _ = execCtx.Store.YieldChildSlotForHumanWait(execCtx.SessionID, currentState)
 				}
-				if execCtx.PlanInputResponder == nil {
-					return session.ToolResult{
-						Name:          "request_user_input",
-						LLMOutput:     "Plan Mode user input requested; child session parked awaiting human input and yielded its execution slot.",
-						DisplayOutput: "Plan Mode user input requested; child session parked awaiting human input.",
-						Metadata: map[string]any{
-							"planmode":           true,
-							"plan_input_pending": true,
-							"request_id":         request.RequestID,
-							"plan_mode_id":       planMode.PlanModeID,
-						},
-					}, nil
-				}
+				return session.ToolResult{
+					Name:          "request_user_input",
+					LLMOutput:     "Plan Mode user input requested; child session parked awaiting human input and yielded its execution slot.",
+					DisplayOutput: "Plan Mode user input requested; child session parked awaiting human input.",
+					Metadata: map[string]any{
+						"planmode":           true,
+						"plan_input_pending": true,
+						"request_id":         request.RequestID,
+						"plan_mode_id":       planMode.PlanModeID,
+					},
+				}, nil
 			}
 			answers, err := execCtx.PlanInputResponder.RequestPlanInput(ctx, execCtx.SessionID, request)
 			if err != nil {
@@ -3328,6 +3328,14 @@ func defRequestUserInput() Definition {
 				}
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return session.ToolResult{}, err
+				}
+				if isChildSession {
+					if curState, sErr := execCtx.Store.LoadState(execCtx.SessionID); sErr == nil {
+						curState.Status = session.StatusAwaitingInput
+						curState.Phase = "plan_input"
+						_ = execCtx.Store.SaveState(execCtx.SessionID, curState)
+						_, _, _ = execCtx.Store.YieldChildSlotForHumanWait(execCtx.SessionID, curState)
+					}
 				}
 				return session.ToolResult{
 					Name:          "request_user_input",

@@ -19,7 +19,17 @@ import (
 )
 
 func TestProviderConfigAdmissionNoLoadedLayer(t *testing.T) {
-	for _, cmd := range [][]string{{"run", "offline"}, {"exec", "offline"}, {"probe-provider"}, {"doctor", "--json"}, {"web", "--listen", "invalid-admission-address"}, {"experimental", "web", "--listen", "invalid-admission-address"}} {
+	for _, cmd := range [][]string{
+		{"run", "offline"},
+		{"exec", "offline"},
+		{"probe-provider"},
+		{"doctor", "--json"},
+		{"web", "--listen", "invalid-admission-address"},
+		{"experimental", "web", "--listen", "invalid-admission-address"},
+		{"experimental", "delegate", "parent-1", "offline"},
+		{"experimental", "queue", "submit", "offline"},
+		{"experimental", "queue", "worker", "--once"},
+	} {
 		t.Run(strings.Join(cmd, "_"), func(t *testing.T) {
 			f := newRunDiagnosticFixture(t)
 			// A malformed candidate must remain uninspected during admission.
@@ -91,6 +101,35 @@ func TestProviderConfigAdmissionBuiltinAndOfflineDoctor(t *testing.T) {
 	}
 	if len(fake.startCalls) != 2 || len(fake.probeCalls) != 1 || len(f.observations()) != 0 {
 		t.Fatalf("unexpected calls: start=%d probe=%d", len(fake.startCalls), len(fake.probeCalls))
+	}
+
+	expOriginal := experimentalRunnerLoader
+	fake.delegateResult = runtime.DelegateResult{SessionID: "child-admitted", Status: session.StatusCompleted}
+	fake.queueJob = session.QueueJob{ID: "job-admitted", Status: session.QueueStatusQueued}
+	var capturedAllowBuiltin []bool
+	experimentalRunnerLoader = func(path, cwd string) (experimentalRunner, *config.Config, error) {
+		cfg, err := loadConfig(path, cwd)
+		return fake, cfg, err
+	}
+	t.Cleanup(func() { experimentalRunnerLoader = expOriginal })
+	for _, args := range [][]string{
+		{"experimental", "delegate", "parent-1", "offline", "--allow-builtin-config"},
+		{"experimental", "queue", "submit", "offline", "--allow-builtin-config"},
+		{"experimental", "queue", "worker", "--once", "--allow-builtin-config"},
+	} {
+		var loadedCfg *config.Config
+		experimentalRunnerLoader = func(path, cwd string) (experimentalRunner, *config.Config, error) {
+			cfg, err := loadConfig(path, cwd)
+			loadedCfg = cfg
+			return fake, cfg, err
+		}
+		if err := Run(context.Background(), args, io.Discard, io.Discard); err != nil {
+			t.Fatalf("explicit experimental --allow-builtin-config %v: %v", args, err)
+		}
+		capturedAllowBuiltin = append(capturedAllowBuiltin, loadedCfg != nil && loadedCfg.AllowBuiltinConfig())
+	}
+	if !reflect.DeepEqual(capturedAllowBuiltin, []bool{true, true, true}) {
+		t.Fatalf("expected cfg.AllowBuiltinConfig()==true across admitted orchestration commands, got %#v", capturedAllowBuiltin)
 	}
 }
 

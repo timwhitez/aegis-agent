@@ -247,6 +247,31 @@ func (s *Store) ReleaseDirectChildSlot(childSessionID string) error {
 	})
 }
 
+// HasLiveDirectChildReservation reports whether childSessionID currently holds a
+// valid direct-child concurrency reservation owned by a live host process,
+// without mutating session state or writing probe reservations.
+func (s *Store) HasLiveDirectChildReservation(childSessionID string) bool {
+	if err := validateStoreID("child session", childSessionID); err != nil {
+		return false
+	}
+	path := filepath.Join(s.directChildReservationDir(), childSessionID+".json")
+	var reservation ChildRunReservation
+	if err := readJSONFile(path, &reservation); err != nil || validateChildRunReservation(reservation) != nil {
+		return false
+	}
+	if !hostProcessOwnerAlive(reservation.WorkerPID, reservation.ProcessIdentity) {
+		return false
+	}
+	if state, stateErr := s.LoadState(childSessionID); stateErr == nil && IsHumanWaitState(state) {
+		createdAt, cErr := time.Parse(time.RFC3339Nano, reservation.CreatedAt)
+		stateAt, sErr := time.Parse(time.RFC3339Nano, state.UpdatedAt)
+		if cErr != nil || sErr != nil || !createdAt.After(stateAt) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) activeDirectChildReservationsByRootLocked() (map[string]int, error) {
 	counts := map[string]int{}
 	now := time.Now().UTC()

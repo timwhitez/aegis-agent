@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2273,7 +2275,8 @@ func coordinationDeadlockNotificationMatchesReason(notification session.Backgrou
 }
 
 func (e *Engine) backgroundNotificationReady(sessionID string) (bool, error) {
-	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, false)
+	_ = reconcileCommittedBackgroundDrainForStore(e.store, sessionID)
+	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, true)
 	notifications, err := e.store.LoadBackgroundNotifications(sessionID)
 	if err != nil {
 		return false, err
@@ -2704,6 +2707,9 @@ func (e *Engine) cancel(ctx context.Context, meta session.SessionMetadata, state
 	}
 	if err := e.appendEvent(meta.ID, "session.cancelled", state.Phase, cancelData); err != nil {
 		return RunResult{}, fmt.Errorf("record session.cancelled event: %w", err)
+	}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		_ = settleParentChildSubBudgetSpend(e.store, meta.ParentSessionID, meta.QueueJobID, meta.ID, latestMeta.EffectiveBudget, true)
 	}
 	if strings.TrimSpace(meta.ParentSessionID) != "" && strings.TrimSpace(meta.QueueJobID) == "" {
 		if err := resolveParentChildSession(e.store, meta.ParentSessionID, meta.ID, session.StatusCancelled); err != nil {
@@ -3325,7 +3331,9 @@ func (e *Engine) rollbackSteerMessageAndGoal(sessionID, messageID string, goalHi
 
 func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetadata, hookManager *hooks.Manager) (int, error) {
 	sessionID := meta.ID
-	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, false)
+	_ = reconcileCommittedBackgroundDrainForStore(e.store, sessionID)
+	_ = e.ensureCommittedBackgroundDrainEvents(sessionID, meta.Mode)
+	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, true)
 	notifications, err := e.store.LoadBackgroundNotifications(sessionID)
 	if err != nil {
 		return 0, err
@@ -3387,12 +3395,17 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 	runningSiblings := collectRunningChildSummaries(e.store, sessionID, coordSnapshot)
 	maxDeliveredSeq := nextSeq
 	newDeliveredKeys := make([]string, 0, len(ordered))
+	notificationIDs := make([]string, 0, len(ordered))
 	for _, item := range ordered {
 		if item.ReportSeq > maxDeliveredSeq {
 			maxDeliveredSeq = item.ReportSeq
 		}
 		newDeliveredKeys = append(newDeliveredKeys, notificationWatermarkKey(item))
+		if strings.TrimSpace(item.ID) != "" {
+			notificationIDs = append(notificationIDs, strings.TrimSpace(item.ID))
+		}
 	}
+	batchDeliveryKey := computeBackgroundBatchDeliveryKey(maxDeliveredSeq, newDeliveredKeys, notificationIDs)
 
 	payload := map[string]any{
 		"delivery_watermark_seq": maxDeliveredSeq,
@@ -3450,6 +3463,9 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 		"source":                 "background_results",
 		"count":                  len(ordered),
 		"delivery_watermark_seq": maxDeliveredSeq,
+		"delivered_report_keys":  append([]string(nil), newDeliveredKeys...),
+		"notification_ids":       append([]string(nil), notificationIDs...),
+		"batch_delivery_key":     batchDeliveryKey,
 		"handoff_budget":         handoffResult.Metadata,
 	}
 	if err := e.store.AppendMessage(sessionID, msg); err != nil {
@@ -3494,10 +3510,12 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 			"source":                 "background_results",
 			"count":                  len(ordered),
 			"delivery_watermark_seq": maxDeliveredSeq,
+			"batch_delivery_key":     batchDeliveryKey,
 		}),
 		events.New(sessionID, "session.background.accepted", "control_drain", map[string]any{
 			"count":                  len(ordered),
 			"delivery_watermark_seq": maxDeliveredSeq,
+			"batch_delivery_key":     batchDeliveryKey,
 		}),
 	}
 	if err := e.appendEvents(sessionID, acceptanceEvents); err != nil {
@@ -3516,6 +3534,266 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 		return 0, fmt.Errorf("record background-results acceptance events: %w", err)
 	}
 	return len(ordered), nil
+}
+
+func computeBackgroundBatchDeliveryKey(maxSeq int64, reportKeys, notificationIDs []string) string {
+	sortedKeys := append([]string(nil), reportKeys...)
+	sort.Strings(sortedKeys)
+	sortedIDs := append([]string(nil), notificationIDs...)
+	sort.Strings(sortedIDs)
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "seq=%d;keys=%s;ids=%s", maxSeq, strings.Join(sortedKeys, "|"), strings.Join(sortedIDs, "|"))
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func stringSliceFromMetaValue(raw any) []string {
+	switch typed := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(typed))
+		for _, s := range typed {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func int64FromMetaValue(raw any) int64 {
+	switch typed := raw.(type) {
+	case int64:
+		return typed
+	case int:
+		return int64(typed)
+	case float64:
+		return int64(typed)
+	case json.Number:
+		if v, err := typed.Int64(); err == nil {
+			return v
+		}
+	}
+	return 0
+}
+
+// reconcileCommittedBackgroundDrainForStore rolls forward any durable
+// <background-agent-results> message that was committed to messages.jsonl right
+// before a crash, advancing notification acceptance and ParentCoordination
+// delivery watermarks so restart recovery never injects a duplicate message.
+func reconcileCommittedBackgroundDrainForStore(store *session.Store, sessionID string) error {
+	if store == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	notifications, err := store.LoadBackgroundNotifications(sessionID)
+	if err != nil {
+		return err
+	}
+	coordSnapshot, coordErr := store.SnapshotParentCoordination(sessionID)
+	if coordErr != nil {
+		return coordErr
+	}
+	if len(notifications) == 0 && !coordSnapshot.HasCoordination {
+		return nil
+	}
+	messages, err := store.LoadMessages(sessionID)
+	if err != nil || len(messages) == 0 {
+		return nil
+	}
+	deliveredKeys := map[string]bool{}
+	deliveredKeyList := []string{}
+	deliveredIDs := map[string]bool{}
+	var maxWatermarkSeq int64
+	var lastAt string
+	foundDrainMsg := false
+	for _, msg := range messages {
+		if msg.Role != "user" || msg.Meta == nil {
+			continue
+		}
+		source, _ := msg.Meta["source"].(string)
+		if source != "background_results" {
+			continue
+		}
+		foundDrainMsg = true
+		if seq := int64FromMetaValue(msg.Meta["delivery_watermark_seq"]); seq > maxWatermarkSeq {
+			maxWatermarkSeq = seq
+		}
+		for _, k := range stringSliceFromMetaValue(msg.Meta["delivered_report_keys"]) {
+			if !deliveredKeys[k] {
+				deliveredKeys[k] = true
+				deliveredKeyList = append(deliveredKeyList, k)
+			}
+		}
+		for _, id := range stringSliceFromMetaValue(msg.Meta["notification_ids"]) {
+			deliveredIDs[id] = true
+		}
+		if strings.TrimSpace(msg.CreatedAt) != "" {
+			lastAt = strings.TrimSpace(msg.CreatedAt)
+		}
+	}
+	if !foundDrainMsg {
+		return nil
+	}
+
+	notifChanged := false
+	for i := range notifications {
+		if notifications[i].DeliveryStatus != session.BackgroundNotificationPending {
+			continue
+		}
+		wkey := notificationWatermarkKey(notifications[i])
+		if deliveredIDs[strings.TrimSpace(notifications[i].ID)] || deliveredKeys[wkey] {
+			notifications[i].DeliveryStatus = session.BackgroundNotificationAccepted
+			notifChanged = true
+		}
+	}
+	if notifChanged {
+		if err := store.UpdateBackgroundNotifications(sessionID, notifications); err != nil {
+			return err
+		}
+	}
+
+	if coordSnapshot.HasCoordination {
+		existingDelivered := map[string]bool{}
+		for _, k := range coordSnapshot.Coordination.DeliveredReportKeys {
+			existingDelivered[k] = true
+		}
+		needsCoordUpdate := maxWatermarkSeq > coordSnapshot.Coordination.DeliveryWatermarkSeq
+		if !needsCoordUpdate {
+			for _, k := range deliveredKeyList {
+				if !existingDelivered[k] {
+					needsCoordUpdate = true
+					break
+				}
+			}
+		}
+		if needsCoordUpdate {
+			if lastAt == "" {
+				lastAt = timeNow().UTC().Format(time.RFC3339Nano)
+			}
+			_, _, err := store.MutateParentCoordination(sessionID, func(coordination *session.ParentCoordination) error {
+				if maxWatermarkSeq > coordination.DeliveryWatermarkSeq {
+					coordination.DeliveryWatermarkSeq = maxWatermarkSeq
+				}
+				if maxWatermarkSeq > coordination.NextReportSeq {
+					coordination.NextReportSeq = maxWatermarkSeq
+				}
+				coordination.LastDeliveredAt = lastAt
+				for _, k := range deliveredKeyList {
+					coordination.DeliveredReportKeys = appendUnique(coordination.DeliveredReportKeys, k)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) ensureCommittedBackgroundDrainEvents(sessionID, mode string) error {
+	if e == nil || e.store == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	messages, err := e.store.LoadMessages(sessionID)
+	if err != nil || len(messages) == 0 {
+		return nil
+	}
+	type drainBatch struct {
+		batchKey string
+		seq      int64
+		count    int
+		text     string
+	}
+	var batches []drainBatch
+	for _, msg := range messages {
+		if msg.Role != "user" || msg.Meta == nil {
+			continue
+		}
+		source, _ := msg.Meta["source"].(string)
+		if source != "background_results" {
+			continue
+		}
+		bkey, _ := msg.Meta["batch_delivery_key"].(string)
+		seq := int64FromMetaValue(msg.Meta["delivery_watermark_seq"])
+		if strings.TrimSpace(bkey) == "" && seq <= 0 {
+			continue
+		}
+		batches = append(batches, drainBatch{
+			batchKey: strings.TrimSpace(bkey),
+			seq:      seq,
+			count:    int(int64FromMetaValue(msg.Meta["count"])),
+			text:     msg.Text,
+		})
+	}
+	if len(batches) == 0 {
+		return nil
+	}
+	eventsList, err := e.store.LoadEvents(sessionID)
+	if err != nil {
+		return nil
+	}
+	hasAcceptedByKey := map[string]bool{}
+	hasAcceptedBySeq := map[int64]bool{}
+	hasUserMsgByKey := map[string]bool{}
+	hasUserMsgBySeq := map[int64]bool{}
+	for _, evt := range eventsList {
+		if evt.Type == "session.background.accepted" {
+			if k, _ := evt.Data["batch_delivery_key"].(string); strings.TrimSpace(k) != "" {
+				hasAcceptedByKey[strings.TrimSpace(k)] = true
+			}
+			if s := int64FromMetaValue(evt.Data["delivery_watermark_seq"]); s > 0 {
+				hasAcceptedBySeq[s] = true
+			}
+		}
+		if evt.Type == "user.message" {
+			src, _ := evt.Data["source"].(string)
+			if src == "background_results" {
+				if k, _ := evt.Data["batch_delivery_key"].(string); strings.TrimSpace(k) != "" {
+					hasUserMsgByKey[strings.TrimSpace(k)] = true
+				}
+				if s := int64FromMetaValue(evt.Data["delivery_watermark_seq"]); s > 0 {
+					hasUserMsgBySeq[s] = true
+				}
+			}
+		}
+	}
+	var missing []events.Event
+	for _, b := range batches {
+		userRecorded := (b.batchKey != "" && hasUserMsgByKey[b.batchKey]) || (b.seq > 0 && hasUserMsgBySeq[b.seq])
+		if !userRecorded {
+			missing = append(missing, events.New(sessionID, "user.message", "control_drain", map[string]any{
+				"text":                   b.text,
+				"mode":                   mode,
+				"source":                 "background_results",
+				"count":                  b.count,
+				"delivery_watermark_seq": b.seq,
+				"batch_delivery_key":     b.batchKey,
+			}))
+		}
+		acceptedRecorded := (b.batchKey != "" && hasAcceptedByKey[b.batchKey]) || (b.seq > 0 && hasAcceptedBySeq[b.seq])
+		if !acceptedRecorded {
+			missing = append(missing, events.New(sessionID, "session.background.accepted", "control_drain", map[string]any{
+				"count":                  b.count,
+				"delivery_watermark_seq": b.seq,
+				"batch_delivery_key":     b.batchKey,
+			}))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return e.appendEvents(sessionID, missing)
 }
 
 func backgroundHandoffReferenceHeader(notifications []session.BackgroundNotification) string {

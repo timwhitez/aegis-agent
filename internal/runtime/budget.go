@@ -107,31 +107,43 @@ type parentRemainingBudget struct {
 	remainingSec    int64
 }
 
-func inspectParentRemainingBudget(store *session.Store, parentMeta *session.SessionMetadata, now time.Time) (parentRemainingBudget, error) {
+func computeParentRemainingBudget(
+	parentMeta *session.SessionMetadata,
+	goal *session.SessionGoal,
+	coord *session.ParentCoordination,
+	now time.Time,
+) parentRemainingBudget {
 	var out parentRemainingBudget
 	if parentMeta == nil {
-		return out, nil
+		return out
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	var coordAllocatedTokens, coordConsumedTokens int64
-	var coordAllocatedReqs int
-	if store != nil {
-		if coord, err := store.LoadParentCoordination(parentMeta.ID); err == nil {
-			coordAllocatedTokens = coord.AllocatedChildTokens
-			coordConsumedTokens = coord.ConsumedChildTokens
-			coordAllocatedReqs = coord.AllocatedChildRequests
-		}
+	var coordAllocatedReqs, coordConsumedReqs int
+	if coord != nil {
+		coordAllocatedTokens = coord.AllocatedChildTokens
+		coordConsumedTokens = coord.ConsumedChildTokens
+		coordAllocatedReqs = coord.AllocatedChildRequests
+		coordConsumedReqs = coord.ConsumedChildRequests
 	}
 	if pb := parentMeta.EffectiveBudget; pb != nil {
 		if pb.MaxTokens > 0 {
-			rem := pb.MaxTokens - pb.UsedTokens - coordAllocatedTokens
+			usedTokens := pb.UsedTokens
+			if coordConsumedTokens > usedTokens {
+				usedTokens = coordConsumedTokens
+			}
+			rem := pb.MaxTokens - usedTokens - coordAllocatedTokens
 			out.hasTokenLimit = true
 			out.remainingTokens = rem
 		}
 		if pb.MaxRequests > 0 {
-			rem := pb.MaxRequests - pb.UsedRequests - coordAllocatedReqs
+			usedReqs := pb.UsedRequests
+			if coordConsumedReqs > usedReqs {
+				usedReqs = coordConsumedReqs
+			}
+			rem := pb.MaxRequests - usedReqs - coordAllocatedReqs
 			out.hasRequestLimit = true
 			out.remainingReqs = rem
 		}
@@ -149,31 +161,46 @@ func inspectParentRemainingBudget(store *session.Store, parentMeta *session.Sess
 			out.remainingSec = remSec
 		}
 	}
-	if store != nil {
-		if goal, err := loadGoalOptional(store, parentMeta.ID); err == nil && goal != nil {
-			if goal.TokenBudget != nil && *goal.TokenBudget > 0 {
-				goalRem := *goal.TokenBudget - goal.TokensUsed - coordAllocatedTokens - coordConsumedTokens
-				if !out.hasTokenLimit || goalRem < out.remainingTokens {
-					out.hasTokenLimit = true
-					out.remainingTokens = goalRem
-				}
+	if goal != nil {
+		if goal.TokenBudget != nil && *goal.TokenBudget > 0 {
+			goalRem := *goal.TokenBudget - goal.TokensUsed - coordAllocatedTokens - coordConsumedTokens
+			if !out.hasTokenLimit || goalRem < out.remainingTokens {
+				out.hasTokenLimit = true
+				out.remainingTokens = goalRem
 			}
-			if goal.TimeBudgetSeconds != nil && *goal.TimeBudgetSeconds > 0 {
-				timeRem := *goal.TimeBudgetSeconds - goal.TimeUsedSeconds
-				if !out.hasLeaseLimit || timeRem < out.remainingSec {
-					out.hasLeaseLimit = true
-					out.remainingSec = timeRem
-				}
+		}
+		if goal.TimeBudgetSeconds != nil && *goal.TimeBudgetSeconds > 0 {
+			timeRem := *goal.TimeBudgetSeconds - goal.TimeUsedSeconds
+			if !out.hasLeaseLimit || timeRem < out.remainingSec {
+				out.hasLeaseLimit = true
+				out.remainingSec = timeRem
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
-func buildValidatedChildEffectiveBudget(
-	store *session.Store,
+func inspectParentRemainingBudget(store *session.Store, parentMeta *session.SessionMetadata, now time.Time) (parentRemainingBudget, error) {
+	if parentMeta == nil {
+		return parentRemainingBudget{}, nil
+	}
+	var coordPtr *session.ParentCoordination
+	var goalPtr *session.SessionGoal
+	if store != nil {
+		if coord, err := store.LoadParentCoordination(parentMeta.ID); err == nil {
+			coordPtr = &coord
+		}
+		if goal, err := loadGoalOptional(store, parentMeta.ID); err == nil {
+			goalPtr = goal
+		}
+	}
+	return computeParentRemainingBudget(parentMeta, goalPtr, coordPtr, now), nil
+}
+
+func validateAndApplyChildSubBudget(
 	cfg *config.Config,
 	parentMeta *session.SessionMetadata,
+	parentRem parentRemainingBudget,
 	requested *session.ChildSubBudget,
 	createdAt time.Time,
 ) (*session.EffectiveBudget, error) {
@@ -186,10 +213,6 @@ func buildValidatedChildEffectiveBudget(
 		}
 	}
 	budget := newEffectiveChildBudget(cfg, session.BudgetSourceRuntimeChild, 0, createdAt)
-	parentRem, err := inspectParentRemainingBudget(store, parentMeta, createdAt)
-	if err != nil {
-		return nil, err
-	}
 	var effectiveSub session.ChildSubBudget
 	if requested != nil {
 		effectiveSub = *requested
@@ -236,79 +259,105 @@ func buildValidatedChildEffectiveBudget(
 	return budget, nil
 }
 
-func reserveParentChildSubBudget(store *session.Store, parentSessionID string, budget *session.EffectiveBudget) error {
-	if store == nil || strings.TrimSpace(parentSessionID) == "" || budget == nil {
-		return nil
+func buildValidatedChildEffectiveBudget(
+	store *session.Store,
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	requested *session.ChildSubBudget,
+	createdAt time.Time,
+) (*session.EffectiveBudget, error) {
+	parentRem, err := inspectParentRemainingBudget(store, parentMeta, createdAt)
+	if err != nil {
+		return nil, err
 	}
-	if budget.MaxTokens <= 0 && budget.MaxRequests <= 0 {
-		return nil
-	}
-	_, _, err := store.MutateParentCoordination(parentSessionID, func(coordination *session.ParentCoordination) error {
-		if coordination.ParentSessionID == "" {
-			*coordination = newParentCoordination(parentSessionID)
-		}
-		if budget.MaxTokens > 0 {
-			coordination.AllocatedChildTokens += budget.MaxTokens
-		}
-		if budget.MaxRequests > 0 {
-			coordination.AllocatedChildRequests += budget.MaxRequests
-		}
-		return nil
-	})
-	return err
+	return validateAndApplyChildSubBudget(cfg, parentMeta, parentRem, requested, createdAt)
 }
 
-func settleParentChildSubBudgetSpend(store *session.Store, parentSessionID string, childBudget *session.EffectiveBudget, releaseAllocated bool) error {
-	if store == nil || strings.TrimSpace(parentSessionID) == "" || childBudget == nil {
-		return nil
+// buildAndReserveChildEffectiveBudget validates < parentRem and atomically
+// reserves AllocatedChildTokens / AllocatedChildRequests inside a single locked
+// MutateParentCoordination transaction so concurrent child spawns/submissions
+// cannot over-allocate a parent's remaining token or request budget.
+func buildAndReserveChildEffectiveBudget(
+	store *session.Store,
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	queueJobID string,
+	childSessionID string,
+	requested *session.ChildSubBudget,
+	createdAt time.Time,
+) (*session.EffectiveBudget, func() error, error) {
+	noopRollback := func() error { return nil }
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
 	}
-	if childBudget.MaxTokens <= 0 && childBudget.MaxRequests <= 0 && childBudget.UsedTokens <= 0 && childBudget.UsedRequests <= 0 {
-		return nil
+	if store == nil || parentMeta == nil || strings.TrimSpace(parentMeta.ID) == "" {
+		budget, err := buildValidatedChildEffectiveBudget(store, cfg, parentMeta, requested, createdAt)
+		return budget, noopRollback, err
 	}
-	chargedTokens := childBudget.UsedTokens
-	if childBudget.MaxTokens > 0 && chargedTokens > childBudget.MaxTokens {
-		chargedTokens = childBudget.MaxTokens
-	}
-	chargedReqs := childBudget.UsedRequests
-	if childBudget.MaxRequests > 0 && chargedReqs > childBudget.MaxRequests {
-		chargedReqs = childBudget.MaxRequests
-	}
-	_, _, err := store.MutateParentCoordination(parentSessionID, func(coordination *session.ParentCoordination) error {
-		if coordination.ParentSessionID == "" {
-			*coordination = newParentCoordination(parentSessionID)
+	parentID := strings.TrimSpace(parentMeta.ID)
+	key := session.ChildSubBudgetKey(queueJobID, childSessionID)
+
+	// Fast path when neither parent limits nor child sub-budget caps require a
+	// token/request reservation write in parent-coordination.json.
+	prelimBudget, prelimErr := buildValidatedChildEffectiveBudget(store, cfg, parentMeta, requested, createdAt)
+	if prelimErr == nil && prelimBudget != nil && prelimBudget.MaxTokens <= 0 && prelimBudget.MaxRequests <= 0 {
+		goal, _ := loadGoalOptional(store, parentID)
+		hasParentCap := (parentMeta.EffectiveBudget != nil && (parentMeta.EffectiveBudget.MaxTokens > 0 || parentMeta.EffectiveBudget.MaxRequests > 0 || parentMeta.EffectiveBudget.MaxLeaseTTLMS > 0)) ||
+			(goal != nil && ((goal.TokenBudget != nil && *goal.TokenBudget > 0) || (goal.TimeBudgetSeconds != nil && *goal.TimeBudgetSeconds > 0)))
+		if !hasParentCap {
+			return prelimBudget, noopRollback, nil
 		}
-		if releaseAllocated {
-			if childBudget.MaxTokens > 0 {
-				coordination.AllocatedChildTokens -= childBudget.MaxTokens
-				if coordination.AllocatedChildTokens < 0 {
-					coordination.AllocatedChildTokens = 0
-				}
+	}
+
+	var built *session.EffectiveBudget
+	var reserved bool
+	_, _, err := store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+		built = nil
+		reserved = false
+		latestParent := *parentMeta
+		if loaded, loadErr := store.LoadMetadata(parentID); loadErr == nil {
+			latestParent = loaded
+		}
+		goal, _ := loadGoalOptional(store, parentID)
+		parentRem := computeParentRemainingBudget(&latestParent, goal, coordination, createdAt)
+		candidate, validateErr := validateAndApplyChildSubBudget(cfg, &latestParent, parentRem, requested, createdAt)
+		if validateErr != nil {
+			return validateErr
+		}
+		built = candidate
+		if candidate.MaxTokens > 0 || candidate.MaxRequests > 0 {
+			if coordination.ParentSessionID == "" {
+				*coordination = newParentCoordination(parentID)
 			}
-			if childBudget.MaxRequests > 0 {
-				coordination.AllocatedChildRequests -= childBudget.MaxRequests
-				if coordination.AllocatedChildRequests < 0 {
-					coordination.AllocatedChildRequests = 0
-				}
-			}
-		}
-		if chargedTokens > 0 {
-			coordination.ConsumedChildTokens += chargedTokens
-		}
-		if chargedReqs > 0 {
-			coordination.ConsumedChildRequests += chargedReqs
+			session.RecordChildSubBudgetReservation(coordination, key, candidate.MaxTokens, candidate.MaxRequests)
+			reserved = true
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, noopRollback, err
 	}
-	if parentMeta, loadErr := store.LoadMetadata(parentSessionID); loadErr == nil && parentMeta.EffectiveBudget != nil {
-		pb := session.CloneEffectiveBudget(parentMeta.EffectiveBudget)
-		session.AddEffectiveBudgetUsage(pb, chargedTokens, chargedReqs, 0, timeNow().UTC())
-		parentMeta.EffectiveBudget = pb
-		_ = store.SaveMetadata(parentMeta.ID, parentMeta)
+	if !reserved || key == "" {
+		return built, noopRollback, nil
 	}
-	return nil
+	rollback := func() error {
+		_, _, rbErr := store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+			if coordination.ParentSessionID == "" {
+				return nil
+			}
+			session.RollbackChildSubBudgetReservation(coordination, key)
+			return nil
+		})
+		return rbErr
+	}
+	return built, rollback, nil
+}
+
+func settleParentChildSubBudgetSpend(store *session.Store, parentSessionID, queueJobID, childSessionID string, childBudget *session.EffectiveBudget, releaseAllocated bool) error {
+	if store == nil {
+		return nil
+	}
+	return store.SettleParentChildSubBudget(parentSessionID, queueJobID, childSessionID, childBudget, releaseAllocated)
 }
 
 func childBudgetActiveRuntimeCheckpointMS(cfg *config.Config) int {

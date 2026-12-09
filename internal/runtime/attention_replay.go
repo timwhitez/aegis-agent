@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -513,53 +512,96 @@ func collectTaskCandidateFiles(
 	children []session.SessionSummary,
 	override AttentionTaskOverride,
 ) []taskFileCandidate {
-	seen := map[string]struct{}{}
-	var out []taskFileCandidate
-	add := func(workdir, rel string) {
-		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rel)))
-		if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "..") || filepath.IsAbs(cleaned) {
-			return
-		}
-		key := workdir + "\x00" + cleaned
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, taskFileCandidate{workdir: workdir, relPath: cleaned})
+	type candidateEntry struct {
+		relPath  string
+		workdirs []string
 	}
-	rootWorkdir := firstNonEmpty(rootMeta.Workdir, rootMeta.RequestedWorkdir)
+	rootWorkdir := strings.TrimSpace(firstNonEmpty(rootMeta.Workdir, rootMeta.RequestedWorkdir))
+	seenIdx := map[string]int{}
+	var entries []candidateEntry
+	appendWorkdir := func(list []string, dir string) []string {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return list
+		}
+		for _, existing := range list {
+			if existing == dir {
+				return list
+			}
+		}
+		return append(list, dir)
+	}
+	add := func(rel string, candidateWorkdirs ...string) {
+		cleaned, ok := session.CleanRelativePath(rel)
+		if !ok {
+			return
+		}
+		idx, exists := seenIdx[cleaned]
+		if !exists {
+			var dirs []string
+			dirs = appendWorkdir(dirs, rootWorkdir)
+			for _, dir := range candidateWorkdirs {
+				dirs = appendWorkdir(dirs, dir)
+			}
+			seenIdx[cleaned] = len(entries)
+			entries = append(entries, candidateEntry{relPath: cleaned, workdirs: dirs})
+			return
+		}
+		for _, dir := range candidateWorkdirs {
+			entries[idx].workdirs = appendWorkdir(entries[idx].workdirs, dir)
+		}
+	}
 	for _, rel := range override.InspectedFiles {
-		add(rootWorkdir, rel)
+		add(rel, rootWorkdir)
 	}
 	if changes, err := store.LoadFileChanges(rootMeta.ID); err == nil {
 		for _, ch := range changes {
-			add(rootWorkdir, ch.Path)
+			add(ch.Path, rootWorkdir)
 		}
 	}
 	if artifacts, err := store.LoadArtifactTracker(rootMeta.ID); err == nil {
 		for _, art := range artifacts {
 			if art.Status.Present && art.Status.TouchedBySession {
-				add(rootWorkdir, firstNonEmpty(art.DisplayPath, art.Path))
+				add(firstNonEmpty(art.DisplayPath, art.Path), rootWorkdir)
 			}
 		}
 	}
 	for _, child := range children {
-		childWorkdir := firstNonEmpty(rootWorkdir, child.Workdir)
 		if report, err := store.LoadTaskReportOptional(child.ID); err == nil && report != nil {
 			for _, rel := range report.TouchedWorkspacePaths {
-				add(childWorkdir, rel)
-				if child.Workdir != "" && child.Workdir != childWorkdir {
-					add(child.Workdir, rel)
-				}
+				add(rel, child.Workdir)
 			}
 		}
 		if changes, err := store.LoadFileChanges(child.ID); err == nil {
 			for _, ch := range changes {
-				add(firstNonEmpty(child.Workdir, childWorkdir), ch.Path)
+				add(ch.Path, child.Workdir)
 			}
 		}
 	}
+	out := make([]taskFileCandidate, 0, len(entries))
+	for _, entry := range entries {
+		chosenWorkdir := firstNonEmpty(entry.workdirs...)
+		for _, dir := range entry.workdirs {
+			if isReadableDeliverableFile(dir, entry.relPath) {
+				chosenWorkdir = dir
+				break
+			}
+		}
+		out = append(out, taskFileCandidate{workdir: chosenWorkdir, relPath: entry.relPath})
+	}
 	return out
+}
+
+func isReadableDeliverableFile(workdir, relPath string) bool {
+	if strings.TrimSpace(workdir) == "" {
+		return false
+	}
+	resolved, err := tools.ResolveWorkspacePath(workdir, relPath)
+	if err != nil {
+		return false
+	}
+	_, _, err = fileutil.ReadRegularFileNoSymlink(resolved)
+	return err == nil
 }
 
 func readAndHashDeliverableFile(workdir, relPath string) ([]byte, string, bool) {

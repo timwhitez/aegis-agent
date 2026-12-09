@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"aegis-agent/internal/events"
@@ -15,6 +16,8 @@ import (
 	"aegis-agent/internal/session"
 	"aegis-agent/internal/tools"
 )
+
+var ErrChildSlotCapacity = errors.New("max active children reached")
 
 type DelegateRequest struct {
 	ParentSessionID string
@@ -177,10 +180,6 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 		}, nil
 	}
 	createdAt := time.Now().UTC()
-	childBudget, err := buildValidatedChildEffectiveBudget(r.store, r.cfg, &parentMeta, req.SubBudget, createdAt)
-	if err != nil {
-		return tools.AgentSpawnResult{}, err
-	}
 	childSessionID := session.NewSessionID()
 	rootSessionID := strings.TrimSpace(parentMeta.RootSessionID)
 	if rootSessionID == "" {
@@ -192,9 +191,46 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 		return tools.AgentSpawnResult{}, err
 	}
 	if !acquired {
-		return tools.AgentSpawnResult{}, fmt.Errorf("max active children reached: %d", limit)
+		return tools.AgentSpawnResult{}, fmt.Errorf("%w: %d", ErrChildSlotCapacity, limit)
 	}
-	_ = reserveParentChildSubBudget(r.store, parentMeta.ID, childBudget)
+	childBudget, rollbackBudget, err := buildAndReserveChildEffectiveBudget(r.store, r.cfg, &parentMeta, "", childSessionID, req.SubBudget, createdAt)
+	if err != nil {
+		_ = r.store.ReleaseDirectChildSlot(childSessionID)
+		return tools.AgentSpawnResult{}, err
+	}
+	coordinationSnapshot, coordSnapshotErr := r.store.SnapshotParentCoordination(req.ParentSessionID)
+	if coordSnapshotErr != nil {
+		_ = rollbackBudget()
+		_ = r.store.ReleaseDirectChildSlot(childSessionID)
+		return tools.AgentSpawnResult{}, fmt.Errorf("snapshot parent coordination for child session %s: %w", childSessionID, coordSnapshotErr)
+	}
+	eventsSnapshot, eventsSnapshotErr := r.store.LoadEvents(req.ParentSessionID)
+	if eventsSnapshotErr == nil {
+		if coordinationErr := addParentChildSession(r.store, req.ParentSessionID, childSessionID, waitMode); coordinationErr != nil {
+			_ = r.restoreDirectChildParentFacts(req.ParentSessionID, coordinationSnapshot, eventsSnapshot)
+			_ = rollbackBudget()
+			_ = r.store.ReleaseDirectChildSlot(childSessionID)
+			return tools.AgentSpawnResult{}, fmt.Errorf("persist parent coordination for child session %s: %w", childSessionID, coordinationErr)
+		}
+	} else {
+		// Stage parent-coordination.json even when parent events.jsonl is unreadable so
+		// a crash during Start is visible to recovery while preserving post-Start event
+		// error reporting.
+		if _, _, stageErr := r.store.MutateParentCoordination(req.ParentSessionID, func(coordination *session.ParentCoordination) error {
+			if coordination.ParentSessionID == "" {
+				*coordination = newParentCoordination(req.ParentSessionID)
+			}
+			coordination.WaitMode = mergeWaitMode(coordination.WaitMode, waitMode)
+			coordination.UnresolvedChildSessions = appendUnique(coordination.UnresolvedChildSessions, childSessionID)
+			coordination.Parked = shouldParkParent(*coordination)
+			return nil
+		}); stageErr != nil {
+			_ = rollbackBudget()
+			_ = r.store.ReleaseDirectChildSlot(childSessionID)
+			return tools.AgentSpawnResult{}, fmt.Errorf("persist parent coordination for child session %s: %w", childSessionID, stageErr)
+		}
+	}
+
 	childRunner := NewRunner(r.cfg)
 	childRunner.SetRunLifecycleHooks(r.lifecycleHooksSnapshot())
 	result, err := childRunner.Start(ctx, StartRequest{
@@ -208,6 +244,7 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 		Mode:                    mode,
 		SystemOverride:          req.SystemOverride,
 		PlanMode:                req.PlanMode,
+		PlanInputUnavailable:    true,
 		ParentSessionID:         req.ParentSessionID,
 		AgentName:               req.AgentName,
 		AgentRole:               req.AgentRole,
@@ -268,21 +305,22 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 				}
 			}
 		}
-		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, loadedChildMeta.EffectiveBudget, true)
+		if handoffErr != nil {
+			coordinationStatus = session.StatusFailed
+			out.Status = session.StatusFailed
+			out.LastError = handoffErr.Error()
+		}
+		releaseAllocated := isTerminalSessionStatus(coordinationStatus)
+		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, "", result.SessionID, loadedChildMeta.EffectiveBudget, releaseAllocated)
 	} else {
-		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, childBudget, true)
-	}
-	if handoffErr != nil {
-		coordinationStatus = session.StatusFailed
-		out.Status = session.StatusFailed
-		out.LastError = handoffErr.Error()
+		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, "", childSessionID, childBudget, true)
+		if eventsSnapshotErr == nil {
+			_ = r.restoreDirectChildParentFacts(req.ParentSessionID, coordinationSnapshot, eventsSnapshot)
+		} else {
+			_ = r.store.RestoreParentCoordination(req.ParentSessionID, coordinationSnapshot)
+		}
 	}
 	if result.SessionID != "" {
-		coordinationSnapshot, snapshotErr := r.store.SnapshotParentCoordination(req.ParentSessionID)
-		if snapshotErr != nil {
-			return out, errors.Join(err, fmt.Errorf("snapshot parent coordination for child session %s: %w", result.SessionID, snapshotErr))
-		}
-		eventsSnapshot, snapshotErr := r.store.LoadEvents(req.ParentSessionID)
 		if eventErr := r.appendEvent(req.ParentSessionID, "session.child.spawned", "delegate", map[string]any{
 			"session_id":       result.SessionID,
 			"status":           out.Status,
@@ -295,32 +333,26 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 			"isolation_mode":   effectiveIsolationMode,
 			"wait_mode":        waitMode,
 		}); eventErr != nil {
+			if eventsSnapshotErr == nil {
+				_ = r.restoreDirectChildParentFacts(req.ParentSessionID, coordinationSnapshot, eventsSnapshot)
+			} else {
+				_ = r.store.RestoreParentCoordination(req.ParentSessionID, coordinationSnapshot)
+			}
 			return out, errors.Join(err, fmt.Errorf("append session.child.spawned event for child session %s: %w", result.SessionID, eventErr))
 		}
-		if snapshotErr != nil {
-			return out, errors.Join(err, fmt.Errorf("snapshot parent events for child session %s: %w", result.SessionID, snapshotErr))
+		if eventsSnapshotErr != nil {
+			_ = r.store.RestoreParentCoordination(req.ParentSessionID, coordinationSnapshot)
+			return out, errors.Join(err, fmt.Errorf("snapshot parent events for child session %s: %w", result.SessionID, eventsSnapshotErr))
 		}
-		// A concurrently issued agent_stop can cancel the child before this
-		// synchronous spawn call reaches its post-run handoff. Engine.cancel has
-		// already written the terminal parent fact in that case; do not re-add the
-		// same child to unresolved before resolving it again.
-		if !parentCoordinationSnapshotHasResolvedChild(coordinationSnapshot, result.SessionID) {
-			if coordinationErr := addParentChildSession(r.store, req.ParentSessionID, result.SessionID, waitMode); coordinationErr != nil {
+		if isTerminalSessionStatus(coordinationStatus) {
+			if coordinationErr := resolveParentChildSession(r.store, req.ParentSessionID, result.SessionID, coordinationStatus); coordinationErr != nil {
 				if restoreErr := r.restoreDirectChildParentFacts(req.ParentSessionID, coordinationSnapshot, eventsSnapshot); restoreErr != nil {
-					coordinationErr = fmt.Errorf("persist parent coordination for child session %s failed with %v; restore parent child facts: %w", result.SessionID, coordinationErr, restoreErr)
+					coordinationErr = fmt.Errorf("resolve parent coordination for child session %s failed with %v; restore parent child facts: %w", result.SessionID, coordinationErr, restoreErr)
 				} else {
-					coordinationErr = fmt.Errorf("persist parent coordination for child session %s: %w", result.SessionID, coordinationErr)
+					coordinationErr = fmt.Errorf("resolve parent coordination for child session %s: %w", result.SessionID, coordinationErr)
 				}
 				return out, errors.Join(err, coordinationErr)
 			}
-		}
-		if coordinationErr := resolveParentChildSession(r.store, req.ParentSessionID, result.SessionID, coordinationStatus); coordinationErr != nil {
-			if restoreErr := r.restoreDirectChildParentFacts(req.ParentSessionID, coordinationSnapshot, eventsSnapshot); restoreErr != nil {
-				coordinationErr = fmt.Errorf("resolve parent coordination for child session %s failed with %v; restore parent child facts: %w", result.SessionID, coordinationErr, restoreErr)
-			} else {
-				coordinationErr = fmt.Errorf("resolve parent coordination for child session %s: %w", result.SessionID, coordinationErr)
-			}
-			return out, errors.Join(err, coordinationErr)
 		}
 		_ = writeSessionSummary(r.store, req.ParentSessionID)
 		_ = writeLongRunCheckpoint(r.store, req.ParentSessionID)
@@ -645,6 +677,13 @@ func (r *Runner) finalizeCancelledJob(parentSessionID string, previous, cancelle
 		_ = r.store.SaveJob(previous)
 		return err
 	}
+	budgetToSettle := cancelled.EffectiveBudget
+	if strings.TrimSpace(cancelled.SessionID) != "" {
+		if childMeta, loadErr := r.store.LoadMetadata(cancelled.SessionID); loadErr == nil && childMeta.EffectiveBudget != nil {
+			budgetToSettle = childMeta.EffectiveBudget
+		}
+	}
+	_ = settleParentChildSubBudgetSpend(r.store, parentSessionID, cancelled.ID, cancelled.SessionID, budgetToSettle, true)
 	_ = writeSessionSummary(r.store, parentSessionID)
 	_ = writeLongRunCheckpoint(r.store, parentSessionID)
 	return nil
@@ -690,12 +729,19 @@ func (r *Runner) cancelInactiveChild(parentSessionID, childSessionID string, job
 	}); err != nil {
 		return err
 	}
+	report, _ := buildAndPersistChildTaskReport(r.store, meta, state, job.Prompt, "", nil, job.VisiblePaths)
 	if job.ID != "" {
 		previous := job
 		job.Status = session.QueueStatusCancelled
 		job.SessionStatus = session.StatusCancelled
 		job.StopReason = session.QueueStopReasonAgentStop
 		job.LastError = "cancelled by parent agent"
+		if effectiveBudget != nil {
+			job.EffectiveBudget = session.CloneEffectiveBudget(effectiveBudget)
+		}
+		if report != nil {
+			job.TaskReport = session.CloneTaskReport(report)
+		}
 		job.ClaimedBy = ""
 		job.ClaimedAt = ""
 		job.HeartbeatAt = ""
@@ -707,8 +753,11 @@ func (r *Runner) cancelInactiveChild(parentSessionID, childSessionID string, job
 		if err := r.finalizeCancelledJob(parentSessionID, previous, job); err != nil {
 			return err
 		}
-	} else if err := resolveParentChildSession(r.store, parentSessionID, childSessionID, session.StatusCancelled); err != nil {
-		return err
+	} else {
+		_ = settleParentChildSubBudgetSpend(r.store, parentSessionID, "", childSessionID, effectiveBudget, true)
+		if err := resolveParentChildSession(r.store, parentSessionID, childSessionID, session.StatusCancelled); err != nil {
+			return err
+		}
 	}
 	if err := r.appendEvent(parentSessionID, "session.child.cancelled", "delegate", map[string]any{
 		"session_id":       childSessionID,
@@ -850,8 +899,10 @@ func (r *Runner) PromptAgent(ctx context.Context, req tools.AgentPromptRequest) 
 		result, continueErr := childRunner.Continue(runCtx, ContinueRequest{
 			SessionID:              childSessionID,
 			Message:                message,
+			PlanInputUnavailable:   true,
 			Source:                 "agent",
 			BudgetExtensionApplied: budgetResumeAuthorized,
+			childSlotPreAcquired:   true,
 		})
 		heartbeatErr := stopHeartbeat()
 		continueErr = errors.Join(continueErr, heartbeatErr)
@@ -875,6 +926,23 @@ func (r *Runner) PromptAgent(ctx context.Context, req tools.AgentPromptRequest) 
 				settleErr = errors.Join(settleErr, r.releasePromptedChildRunSlot(childSessionID, previousJob, false))
 			}
 		} else if result.SessionID != "" && result.Status != "" {
+			if childMeta, mErr := r.store.LoadMetadata(result.SessionID); mErr == nil {
+				var visiblePaths []string
+				if msgs, msgErr := r.store.LoadMessages(result.SessionID); msgErr == nil {
+					effWD := firstNonEmpty(childMeta.Workdir, childMeta.RequestedWorkdir)
+					reqWD := firstNonEmpty(childMeta.RequestedWorkdir, parentMeta.Workdir)
+					visiblePaths = collectVisibleSessionOutputs(effWD, msgs)
+					if reqWD != "" && effWD != "" {
+						if synced, sErr := syncVisibleSessionOutputs(reqWD, effWD, visiblePaths); sErr == nil {
+							visiblePaths = synced
+						}
+					}
+				}
+				if cState, sErr := r.store.LoadState(result.SessionID); sErr == nil {
+					_, _ = buildAndPersistChildTaskReport(r.store, childMeta, cState, "", result.FinalText, nil, visiblePaths)
+				}
+				_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, "", result.SessionID, childMeta.EffectiveBudget, isTerminalSessionStatus(result.Status))
+			}
 			if reconcileErr := resolveParentChildSession(r.store, parentMeta.ID, result.SessionID, result.Status); reconcileErr != nil {
 				settleErr = errors.Join(settleErr, reconcileErr)
 			}
@@ -1073,7 +1141,7 @@ func (r *Runner) acquirePromptedChildRunSlot(parent session.SessionMetadata, chi
 			return session.QueueJob{}, false, fmt.Errorf("acquire queue child resume slot for %s: %w", queueJobID, err)
 		}
 		if !acquired {
-			return session.QueueJob{}, false, fmt.Errorf("max active children reached: %d", limit)
+			return session.QueueJob{}, false, fmt.Errorf("%w: %d", ErrChildSlotCapacity, limit)
 		}
 		return previous, false, nil
 	}
@@ -1096,7 +1164,7 @@ func (r *Runner) acquirePromptedChildRunSlot(parent session.SessionMetadata, chi
 		return session.QueueJob{}, false, err
 	}
 	if !acquired {
-		return session.QueueJob{}, false, fmt.Errorf("max active children reached: %d", limit)
+		return session.QueueJob{}, false, fmt.Errorf("%w: %d", ErrChildSlotCapacity, limit)
 	}
 	return session.QueueJob{}, true, nil
 }
@@ -1128,12 +1196,28 @@ func (r *Runner) releasePromptedChildRunSlot(childSessionID string, previousJob 
 
 func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous session.QueueJob, result RunResult) error {
 	meta, metaErr := r.store.LoadMetadata(result.SessionID)
-	var report *session.TaskReport
+	childState, stateErr := r.store.LoadState(result.SessionID)
+	visiblePaths := uniqueRelativePaths(previous.VisiblePaths)
 	if metaErr == nil {
-		if childState, stateErr := r.store.LoadState(result.SessionID); stateErr == nil {
-			report, _ = buildAndPersistChildTaskReport(r.store, meta, childState, previous.Prompt, result.FinalText, nil, previous.VisiblePaths)
+		if messages, msgErr := r.store.LoadMessages(result.SessionID); msgErr == nil {
+			effWD := firstNonEmpty(meta.Workdir, previous.EffectiveWorkdir, previous.RequestedWorkdir)
+			reqWD := firstNonEmpty(meta.RequestedWorkdir, previous.RequestedWorkdir)
+			collected := collectVisibleSessionOutputs(effWD, messages)
+			if reqWD != "" && effWD != "" {
+				if synced, syncErr := syncVisibleSessionOutputs(reqWD, effWD, collected); syncErr == nil {
+					collected = synced
+				}
+			}
+			if len(collected) > 0 {
+				visiblePaths = uniqueRelativePaths(append(visiblePaths, collected...))
+			}
 		}
 	}
+	var report *session.TaskReport
+	if metaErr == nil && stateErr == nil {
+		report, _ = buildAndPersistChildTaskReport(r.store, meta, childState, previous.Prompt, result.FinalText, nil, visiblePaths)
+	}
+	humanWait := stateErr == nil && session.IsHumanWaitState(childState)
 	job, err := r.store.UpdateQueueJobAfterExecution(previous.ID, session.QueueExecutionSettlement, func(current *session.QueueJob) {
 		job := current
 		job.SessionID = result.SessionID
@@ -1157,7 +1241,11 @@ func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous sess
 			job.StopReason = ""
 		default:
 			job.Status = session.QueueStatusBlocked
-			job.StopReason = ""
+			if humanWait {
+				job.StopReason = session.QueueStopReasonHumanWait
+			} else {
+				job.StopReason = ""
+			}
 			if strings.TrimSpace(job.LastError) == "" {
 				job.LastError = "child session is resumable: " + result.Status
 			}
@@ -1165,6 +1253,9 @@ func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous sess
 		if metaErr == nil {
 			job.EffectiveWorkdir = meta.Workdir
 			job.EffectiveBudget = session.CloneEffectiveBudget(meta.EffectiveBudget)
+		}
+		if len(visiblePaths) > 0 {
+			job.VisiblePaths = visiblePaths
 		}
 		if report != nil {
 			job.TaskReport = session.CloneTaskReport(report)
@@ -1176,6 +1267,9 @@ func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous sess
 			return errors.Join(err, r.recordQueueJobLeaseFailure(parentSessionID, previous.ID, err, 1))
 		}
 		return err
+	}
+	if parentSessionID != "" {
+		_ = settleParentChildSubBudgetSpend(r.store, parentSessionID, job.ID, job.SessionID, job.EffectiveBudget, isTerminalQueueStatus(job.Status))
 	}
 	if isTerminalQueueStatus(job.Status) {
 		if err := resolveParentQueueJob(r.store, parentSessionID, job.ID, job.Status); err != nil {
@@ -1348,13 +1442,14 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 		return session.QueueJob{}, err
 	}
 	createdAt := time.Now().UTC()
-	effectiveBudget, err := buildValidatedChildEffectiveBudget(r.store, r.cfg, parentMeta, req.SubBudget, createdAt)
+	jobID := session.NewQueueJobID()
+	effectiveBudget, rollbackBudget, err := buildAndReserveChildEffectiveBudget(r.store, r.cfg, parentMeta, jobID, "", req.SubBudget, createdAt)
 	if err != nil {
 		return session.QueueJob{}, err
 	}
 	job := session.QueueJob{
 		SchemaVersion:    1,
-		ID:               session.NewQueueJobID(),
+		ID:               jobID,
 		CreatedAt:        createdAt.Format(time.RFC3339Nano),
 		UpdatedAt:        createdAt.Format(time.RFC3339Nano),
 		Status:           session.QueueStatusQueued,
@@ -1378,17 +1473,20 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 		EffectiveBudget:  effectiveBudget,
 	}
 	if err := r.store.EnqueueJob(job); err != nil {
+		_ = rollbackBudget()
 		return session.QueueJob{}, err
 	}
 	if job.ParentSessionID != "" {
 		previousCoordination, err := r.store.SnapshotParentCoordination(job.ParentSessionID)
 		if err != nil {
+			_ = rollbackBudget()
 			if deleteErr := r.store.DeleteJob(job.ID); deleteErr != nil {
 				return session.QueueJob{}, fmt.Errorf("snapshot parent coordination for queue job %s failed with %v; delete queued job after failed parent coordination snapshot: %w", job.ID, err, deleteErr)
 			}
 			return session.QueueJob{}, err
 		}
 		if err := addParentQueueJob(r.store, job.ParentSessionID, job.ID, job.WaitMode); err != nil {
+			_ = rollbackBudget()
 			if deleteErr := r.store.DeleteJob(job.ID); deleteErr != nil {
 				return session.QueueJob{}, fmt.Errorf("persist parent coordination for queue job %s failed with %v; delete queued job after failed parent coordination: %w", job.ID, err, deleteErr)
 			}
@@ -1409,14 +1507,15 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 			})
 		}); err != nil {
 			if restoreErr := r.store.RestoreParentCoordination(job.ParentSessionID, previousCoordination); restoreErr != nil {
+				_ = rollbackBudget()
 				return session.QueueJob{}, fmt.Errorf("append session.child.queued event for queue job %s failed with %v; restore parent coordination after failed child queued event: %w", job.ID, err, restoreErr)
 			}
+			_ = rollbackBudget()
 			if deleteErr := r.store.DeleteJob(job.ID); deleteErr != nil {
 				return session.QueueJob{}, fmt.Errorf("append session.child.queued event for queue job %s failed with %v; delete queued job after failed child queued event: %w", job.ID, err, deleteErr)
 			}
 			return session.QueueJob{}, err
 		}
-		_ = reserveParentChildSubBudget(r.store, job.ParentSessionID, job.EffectiveBudget)
 		_ = writeSessionSummary(r.store, job.ParentSessionID)
 		_ = writeLongRunCheckpoint(r.store, job.ParentSessionID)
 	}
@@ -1481,6 +1580,7 @@ func (r *Runner) ProcessNextJob(ctx context.Context) (session.QueueJob, bool, er
 		Workdir:                 job.RequestedWorkdir,
 		Mode:                    job.Mode,
 		SystemOverride:          job.SystemOverride,
+		PlanInputUnavailable:    true,
 		ParentSessionID:         job.ParentSessionID,
 		AgentName:               job.AgentName,
 		AgentRole:               job.AgentRole,
@@ -1593,9 +1693,7 @@ func (r *Runner) ProcessNextJob(ctx context.Context) (session.QueueJob, bool, er
 		return job, true, err
 	}
 	if job.ParentSessionID != "" {
-		if isTerminalQueueStatus(job.Status) {
-			_ = settleParentChildSubBudgetSpend(r.store, job.ParentSessionID, job.EffectiveBudget, true)
-		}
+		_ = settleParentChildSubBudgetSpend(r.store, job.ParentSessionID, job.ID, job.SessionID, job.EffectiveBudget, isTerminalQueueStatus(job.Status))
 		var terminalCoordinationSnapshot session.ParentCoordinationSnapshot
 		var restoreTerminalCoordination bool
 		if isTerminalQueueStatus(job.Status) {
@@ -2022,15 +2120,271 @@ func uniqueRelativePaths(paths []string) []string {
 	seen := make(map[string]struct{}, len(paths))
 	out := make([]string, 0, len(paths))
 	for _, path := range paths {
-		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
-		if cleaned == "" || cleaned == "." {
+		cleaned, ok := session.CleanRelativePath(path)
+		if !ok {
 			continue
 		}
-		if _, ok := seen[cleaned]; ok {
+		if _, exists := seen[cleaned]; exists {
 			continue
 		}
 		seen[cleaned] = struct{}{}
 		out = append(out, cleaned)
 	}
 	return out
+}
+
+// ChildResumeLease holds an active child concurrency slot (direct reservation
+// or resumed queue job lease) and pre-resume parent coordination snapshot when
+// a slot-yielded or paused child session is continued via human approval/input
+// or direct Runner.Continue.
+type ChildResumeLease struct {
+	mu                         sync.Mutex
+	runner                     *Runner
+	parentSessionID            string
+	childSessionID             string
+	queueJobID                 string
+	previousJob                session.QueueJob
+	directSlotReserved         bool
+	coordSnapshot              session.ParentCoordinationSnapshot
+	coordMutated               bool
+	directParentEventsSnapshot []events.Event
+	hasParentEventsSnapshot    bool
+	closed                     bool
+}
+
+func (l *ChildResumeLease) isClosed() bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
+// Rollback releases a pre-run child resume slot and restores pre-resume parent
+// coordination facts when continuation aborts before execution starts.
+func (l *ChildResumeLease) Rollback() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	l.mu.Unlock()
+
+	var errs []error
+	if err := l.runner.releasePromptedChildRunSlot(l.childSessionID, l.previousJob, l.directSlotReserved); err != nil {
+		errs = append(errs, err)
+	}
+	if l.coordMutated {
+		if err := l.runner.store.RestoreParentCoordination(l.parentSessionID, l.coordSnapshot); err != nil {
+			errs = append(errs, err)
+		}
+		if l.hasParentEventsSnapshot {
+			if err := l.runner.store.RestoreEvents(l.parentSessionID, l.directParentEventsSnapshot); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// AcquireChildResumeSlot validates and reserves a child concurrency slot for
+// resuming a child session via human approval/input or Web/CLI continuation.
+// For root sessions (ParentSessionID == ""), it returns (nil, nil).
+func (r *Runner) AcquireChildResumeSlot(sessionID string) (*ChildResumeLease, error) {
+	meta, err := r.store.LoadMetadata(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(meta.ParentSessionID) == "" {
+		return nil, nil
+	}
+	state, err := r.store.LoadState(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if state.Status == session.StatusPaused && session.IsChildBudgetPauseReason(state.PauseReason) {
+		return nil, fmt.Errorf("child session %s is paused by %s; only its parent can resume it with an explicit budget extension", meta.ID, state.PauseReason)
+	}
+	if err := ValidateContinueTargetWithStore(r.store, meta, state); err != nil {
+		return nil, err
+	}
+	return r.acquireChildResumeSlotForMeta(meta)
+}
+
+func (r *Runner) acquireChildResumeSlotForMeta(meta session.SessionMetadata) (*ChildResumeLease, error) {
+	parentID := strings.TrimSpace(meta.ParentSessionID)
+	if parentID == "" {
+		return nil, nil
+	}
+	rootID := strings.TrimSpace(meta.RootSessionID)
+	if rootID == "" {
+		if parentMeta, err := r.store.LoadMetadata(parentID); err == nil {
+			rootID = firstNonEmpty(strings.TrimSpace(parentMeta.RootSessionID), parentMeta.ID)
+		}
+	}
+	if rootID == "" {
+		rootID = parentID
+	}
+	limit := r.cfg.Runtime.MultiAgent.MaxActiveChildren
+	queueJobID := strings.TrimSpace(meta.QueueJobID)
+	if queueJobID != "" {
+		previous, acquired, err := r.store.AcquireQueueChildResumeSlot(parentID, queueJobID, meta.ID, limit)
+		if err != nil {
+			return nil, fmt.Errorf("acquire queue child resume slot for %s: %w", queueJobID, err)
+		}
+		if !acquired {
+			return nil, fmt.Errorf("%w: %d", ErrChildSlotCapacity, limit)
+		}
+		coordSnapshot, snapErr := r.store.SnapshotParentCoordination(parentID)
+		coordMutated := false
+		if snapErr == nil && coordSnapshot.HasCoordination && containsStringValue(coordSnapshot.Coordination.WaitingApprovalQueueJobs, queueJobID) {
+			if _, _, mutErr := r.store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+				coordination.WaitingApprovalQueueJobs = removeString(coordination.WaitingApprovalQueueJobs, queueJobID)
+				coordination.UnresolvedQueueJobs = appendUnique(coordination.UnresolvedQueueJobs, queueJobID)
+				coordination.Parked = shouldParkParent(*coordination)
+				return nil
+			}); mutErr != nil {
+				_ = r.releasePromptedChildRunSlot(meta.ID, previous, false)
+				return nil, mutErr
+			}
+			coordMutated = true
+		}
+		return &ChildResumeLease{
+			runner:          r,
+			parentSessionID: parentID,
+			childSessionID:  meta.ID,
+			queueJobID:      queueJobID,
+			previousJob:     previous,
+			coordSnapshot:   coordSnapshot,
+			coordMutated:    coordMutated,
+		}, nil
+	}
+
+	acquired, err := r.store.AcquireDirectChildSlot(parentID, rootID, meta.ID, limit)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, fmt.Errorf("%w: %d", ErrChildSlotCapacity, limit)
+	}
+	coordSnapshot, snapErr := r.store.SnapshotParentCoordination(parentID)
+	if snapErr != nil {
+		_ = r.store.ReleaseDirectChildSlot(meta.ID)
+		return nil, snapErr
+	}
+	parentEvents, evErr := r.store.LoadEvents(parentID)
+	hasEvents := evErr == nil
+	if hasEvents {
+		if err := addParentChildSession(r.store, parentID, meta.ID, parentWaitAll); err != nil {
+			_ = r.store.ReleaseDirectChildSlot(meta.ID)
+			return nil, err
+		}
+	} else {
+		if _, _, mutErr := r.store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+			if coordination.ParentSessionID == "" {
+				*coordination = newParentCoordination(parentID)
+			}
+			coordination.CompletedChildSessions = removeString(coordination.CompletedChildSessions, meta.ID)
+			coordination.FailedChildSessions = removeString(coordination.FailedChildSessions, meta.ID)
+			coordination.CancelledChildSessions = removeString(coordination.CancelledChildSessions, meta.ID)
+			coordination.WaitingApprovalChildSessions = removeString(coordination.WaitingApprovalChildSessions, meta.ID)
+			coordination.UnresolvedChildSessions = appendUnique(coordination.UnresolvedChildSessions, meta.ID)
+			coordination.Parked = shouldParkParent(*coordination)
+			return nil
+		}); mutErr != nil {
+			_ = r.store.ReleaseDirectChildSlot(meta.ID)
+			return nil, mutErr
+		}
+	}
+	return &ChildResumeLease{
+		runner:                     r,
+		parentSessionID:            parentID,
+		childSessionID:             meta.ID,
+		directSlotReserved:         true,
+		coordSnapshot:              coordSnapshot,
+		coordMutated:               true,
+		directParentEventsSnapshot: parentEvents,
+		hasParentEventsSnapshot:    hasEvents,
+	}, nil
+}
+
+func (r *Runner) settleChildResumeLease(l *ChildResumeLease, fallbackMeta session.SessionMetadata, result RunResult, runErr error, heartbeatErr error) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	l.mu.Unlock()
+
+	var settleErr error
+	if l.directSlotReserved {
+		if relErr := r.store.ReleaseDirectChildSlot(l.childSessionID); relErr != nil {
+			settleErr = errors.Join(settleErr, relErr)
+		}
+	}
+	if l.queueJobID != "" && (heartbeatErr != nil || errors.Is(runErr, session.ErrQueueJobLeaseLost)) {
+		return errors.Join(settleErr, heartbeatErr)
+	}
+
+	childMeta := fallbackMeta
+	if loadedMeta, mErr := r.store.LoadMetadata(l.childSessionID); mErr == nil {
+		childMeta = loadedMeta
+	}
+	childState, stateErr := r.store.LoadState(l.childSessionID)
+	if stateErr != nil {
+		childState = session.State{Status: firstNonEmpty(result.Status, session.StatusFailed), LastError: result.LastError}
+	}
+	if result.SessionID == "" {
+		result.SessionID = l.childSessionID
+	}
+	if result.Status == "" {
+		result.Status = childState.Status
+	}
+
+	if l.queueJobID != "" {
+		if recErr := r.reconcilePromptedChildJob(l.parentSessionID, l.previousJob, result); recErr != nil {
+			settleErr = errors.Join(settleErr, recErr)
+		}
+		return settleErr
+	}
+
+	var visiblePaths []string
+	if messages, msgErr := r.store.LoadMessages(l.childSessionID); msgErr == nil {
+		effWD := firstNonEmpty(childMeta.Workdir, childMeta.RequestedWorkdir)
+		reqWD := childMeta.RequestedWorkdir
+		if reqWD == "" {
+			if pMeta, pErr := r.store.LoadMetadata(l.parentSessionID); pErr == nil {
+				reqWD = firstNonEmpty(pMeta.Workdir, pMeta.RequestedWorkdir)
+			}
+		}
+		visiblePaths = collectVisibleSessionOutputs(effWD, messages)
+		if reqWD != "" && effWD != "" {
+			if synced, syncErr := syncVisibleSessionOutputs(reqWD, effWD, visiblePaths); syncErr == nil {
+				visiblePaths = synced
+			}
+		}
+	}
+	report, _ := buildAndPersistChildTaskReport(r.store, childMeta, childState, "", result.FinalText, nil, visiblePaths)
+	isTerminal := isTerminalSessionStatus(childState.Status)
+	_ = settleParentChildSubBudgetSpend(r.store, l.parentSessionID, "", l.childSessionID, childMeta.EffectiveBudget, isTerminal)
+	if isTerminal {
+		if recErr := resolveParentChildSession(r.store, l.parentSessionID, l.childSessionID, childState.Status); recErr != nil {
+			settleErr = errors.Join(settleErr, recErr)
+		}
+		n := session.NewChildSessionNotification(childMeta, childState, report, visiblePaths)
+		n.WatermarkKey = buildChildReportWatermarkKey("", l.childSessionID, "", childState.Status, childState.Phase, childState.Turn)
+		_ = r.store.EnsureBackgroundNotification(l.parentSessionID, n)
+		_ = writeSessionSummary(r.store, l.parentSessionID)
+		_ = writeLongRunCheckpoint(r.store, l.parentSessionID)
+	}
+	return settleErr
 }

@@ -217,14 +217,14 @@ func collectChildTouchedWorkspacePaths(store *session.Store, sessionID string, v
 	var paths []string
 	if changes, err := store.LoadFileChanges(sessionID); err == nil {
 		for _, change := range changes {
-			if strings.TrimSpace(change.Path) != "" {
-				paths = append(paths, filepath.ToSlash(change.Path))
+			if cleaned, ok := session.CleanRelativePath(change.Path); ok {
+				paths = append(paths, cleaned)
 			}
 		}
 	}
 	for _, visible := range visiblePaths {
-		if strings.TrimSpace(visible) != "" {
-			paths = append(paths, filepath.ToSlash(visible))
+		if cleaned, ok := session.CleanRelativePath(visible); ok {
+			paths = append(paths, cleaned)
 		}
 	}
 	return uniqueRelativePaths(paths)

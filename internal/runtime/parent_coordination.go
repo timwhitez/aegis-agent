@@ -4,8 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -376,10 +376,14 @@ func OrderTurnBoundaryNotifications(pending []session.BackgroundNotification) []
 //  3. Interrupted rounds left in StatusRunning with a dead owner are marked
 //     failed once with a structured blocker receipt without silent re-execution.
 func RecoverParentCoordinationAfterCrash(store *session.Store, parentSessionID string) error {
-	return reconcileParentChildCrashAndWatermarks(store, parentSessionID, true)
+	return reconcileParentChildCrashAndWatermarksWithOptions(store, parentSessionID, true, false)
 }
 
 func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionID string, failDeadRunningRounds bool) error {
+	return reconcileParentChildCrashAndWatermarksWithOptions(store, parentSessionID, failDeadRunningRounds, true)
+}
+
+func reconcileParentChildCrashAndWatermarksWithOptions(store *session.Store, parentSessionID string, failDeadRunningRounds bool, requireCoordinationFile bool) error {
 	parentSessionID = strings.TrimSpace(parentSessionID)
 	if store == nil || parentSessionID == "" {
 		return nil
@@ -387,7 +391,7 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 	coordination, coordErr := store.LoadParentCoordination(parentSessionID)
 	if coordErr != nil {
 		if errors.Is(coordErr, fs.ErrNotExist) {
-			if !failDeadRunningRounds {
+			if requireCoordinationFile || !failDeadRunningRounds {
 				// Fast path: single-session turns with no parent-coordination.json
 				// have never delegated child sessions or queue jobs.
 				return nil
@@ -395,8 +399,14 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 		} else {
 			return coordErr
 		}
-	} else if !failDeadRunningRounds && len(coordination.UnresolvedChildSessions) == 0 && len(coordination.UnresolvedQueueJobs) == 0 {
-		return nil
+	} else {
+		_ = reconcileCommittedBackgroundDrainForStore(store, parentSessionID)
+		if refreshed, refreshErr := store.LoadParentCoordination(parentSessionID); refreshErr == nil {
+			coordination = refreshed
+		}
+		if !failDeadRunningRounds && len(coordination.UnresolvedChildSessions) == 0 && len(coordination.UnresolvedQueueJobs) == 0 {
+			return nil
+		}
 	}
 	if _, err := store.LoadMetadata(parentSessionID); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -439,7 +449,7 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 		if err != nil {
 			continue
 		}
-		if childState.Status == session.StatusRunning && failDeadRunningRounds && !childHasLiveExecutionOwner(store, childMeta) {
+		if childState.Status == session.StatusRunning && failDeadRunningRounds && !childHasLiveExecutionOwner(store, childMeta, childState) {
 			childState.Status = session.StatusFailed
 			childState.Phase = "interrupt"
 			childState.IncompleteReason = "interrupted_round"
@@ -466,6 +476,7 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 		}
 
 		if session.IsHumanWaitState(childState) {
+			_ = settleParentChildSubBudgetSpend(store, parentSessionID, childMeta.QueueJobID, childMeta.ID, childMeta.EffectiveBudget, false)
 			report, _ := store.LoadTaskReportOptional(childMeta.ID)
 			if report == nil {
 				report, _ = buildAndPersistChildTaskReport(store, childMeta, childState, "", extractLatestChildFinalReply(store, childMeta.ID, childState), nil, nil)
@@ -476,7 +487,12 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 			continue
 		}
 
+		if childState.Status == session.StatusPaused {
+			_ = settleParentChildSubBudgetSpend(store, parentSessionID, childMeta.QueueJobID, childMeta.ID, childMeta.EffectiveBudget, false)
+		}
+
 		if isTerminalSessionStatus(childState.Status) {
+			_ = settleParentChildSubBudgetSpend(store, parentSessionID, childMeta.QueueJobID, childMeta.ID, childMeta.EffectiveBudget, true)
 			report, _ := store.LoadTaskReportOptional(childMeta.ID)
 			if report == nil {
 				report, _ = buildAndPersistChildTaskReport(store, childMeta, childState, "", extractLatestChildFinalReply(store, childMeta.ID, childState), nil, nil)
@@ -516,8 +532,11 @@ func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionI
 	return nil
 }
 
-func childHasLiveExecutionOwner(store *session.Store, childMeta session.SessionMetadata) bool {
+func childHasLiveExecutionOwner(store *session.Store, childMeta session.SessionMetadata, childState session.State) bool {
 	if hasActiveChildHandle(store, childMeta.ID) {
+		return true
+	}
+	if alive, err := ApprovalPreparationOwnerAlive(store, childMeta.ID); err != nil || alive {
 		return true
 	}
 	if strings.TrimSpace(childMeta.QueueJobID) != "" {
@@ -528,15 +547,39 @@ func childHasLiveExecutionOwner(store *session.Store, childMeta session.SessionM
 		}
 		return false
 	}
-	// Check if direct child has an active process-owned reservation.
-	resPath := fmt.Sprintf("%s/_queue/active_children/%s.json", store.Root(), childMeta.ID)
-	if _, err := os.Stat(resPath); err == nil {
-		// Let store slot inspection verify process liveness.
-		if ok, acquireErr := store.AcquireDirectChildSlot(childMeta.ParentSessionID, firstNonEmpty(childMeta.RootSessionID, childMeta.ParentSessionID), childMeta.ID+"__probe__", 1<<20); acquireErr == nil && ok {
-			_ = store.ReleaseDirectChildSlot(childMeta.ID + "__probe__")
-		}
-		if _, statAfter := os.Stat(resPath); statAfter == nil {
-			return true
+	if store.HasLiveDirectChildReservation(childMeta.ID) {
+		return true
+	}
+	return childHasLiveRecordedOwnerEvent(store, childMeta.ID, childState)
+}
+
+func childHasLiveRecordedOwnerEvent(store *session.Store, childSessionID string, state session.State) bool {
+	eventsList, err := store.LoadEvents(childSessionID)
+	if err != nil || len(eventsList) == 0 {
+		return false
+	}
+	stateUpdatedAt, hasStateTime := parseOwnerTimestamp(state.UpdatedAt)
+	for i := len(eventsList) - 1; i >= 0; i-- {
+		evt := eventsList[i]
+		switch evt.Type {
+		case "webconsole.handle.released", RunOwnerReleasedEventType:
+			if hasStateTime {
+				if releasedAt, ok := ownerReleaseTimestamp(evt); ok && releasedAt.Before(stateUpdatedAt) {
+					return false
+				}
+			}
+			return false
+		case "webconsole.handle.acquired", RunOwnerAcquiredEventType:
+			pid := intFromEventData(evt.Data, "pid")
+			if pid <= 0 {
+				if rawID, _ := evt.Data["process_start_id"].(string); rawID != "" {
+					pidText, _, _ := strings.Cut(strings.TrimSpace(rawID), ":")
+					if parsed, convErr := strconv.Atoi(strings.TrimSpace(pidText)); convErr == nil {
+						pid = parsed
+					}
+				}
+			}
+			return pid > 0 && session.ProcessOwnerAlive(pid, "")
 		}
 	}
 	return false

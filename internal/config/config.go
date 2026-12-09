@@ -69,6 +69,7 @@ type Config struct {
 	loadReport            LoadReport
 	hasProviderProvenance bool
 	declaredProviders     map[string]bool
+	allowBuiltinConfig    bool
 }
 
 type Provider struct {
@@ -979,6 +980,7 @@ func Clone(cfg *Config) (*Config, error) {
 		out.loadReport = cloneLoadReport(cfg.loadReport)
 		out.hasProviderProvenance = cfg.hasProviderProvenance
 		out.declaredProviders = maps.Clone(cfg.declaredProviders)
+		out.allowBuiltinConfig = cfg.allowBuiltinConfig
 	}
 	return &out, nil
 }
@@ -1021,6 +1023,28 @@ func (c *Config) HasLoadedConfigFile() bool {
 		}
 	}
 	return false
+}
+
+// SetAllowBuiltinConfig records explicit operator authorization (e.g.
+// --allow-builtin-config) to execute against builtin provider defaults.
+func (c *Config) SetAllowBuiltinConfig(allow bool) {
+	if c != nil {
+		c.allowBuiltinConfig = allow
+	}
+}
+
+// AllowBuiltinConfig reports whether builtin provider profiles are authorized
+// for execution. Directly assembled configs (SDK/tests without a completed load
+// report) are explicit inputs; loaded configurations require explicit
+// authorization via SetAllowBuiltinConfig(true).
+func (c *Config) AllowBuiltinConfig() bool {
+	if c == nil {
+		return false
+	}
+	if !c.loadReport.Complete {
+		return true
+	}
+	return c.allowBuiltinConfig
 }
 
 // WorkerModelProfile looks up an explicitly configured worker model profile by name.

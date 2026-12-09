@@ -1217,9 +1217,272 @@ func (s *Store) SnapshotParentCoordination(sessionID string) (ParentCoordination
 		}
 		return snapshot, err
 	}
+	if coordination.ChildSubBudgetLedger != nil {
+		coordination.ChildSubBudgetLedger = append([]ChildSubBudgetLedgerEntry(nil), coordination.ChildSubBudgetLedger...)
+	}
 	snapshot.Coordination = coordination
 	snapshot.HasCoordination = true
 	return snapshot, nil
+}
+
+func ChildSubBudgetKey(queueJobID, childSessionID string) string {
+	if jid := strings.TrimSpace(queueJobID); jid != "" {
+		return "job:" + jid
+	}
+	if cid := strings.TrimSpace(childSessionID); cid != "" {
+		return "child:" + cid
+	}
+	return ""
+}
+
+func RecordChildSubBudgetReservation(coordination *ParentCoordination, key string, maxTokens int64, maxRequests int) {
+	if coordination == nil || (maxTokens <= 0 && maxRequests <= 0) {
+		return
+	}
+	if maxTokens > 0 {
+		coordination.AllocatedChildTokens += maxTokens
+	}
+	if maxRequests > 0 {
+		coordination.AllocatedChildRequests += maxRequests
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	for i := range coordination.ChildSubBudgetLedger {
+		if coordination.ChildSubBudgetLedger[i].Key == key {
+			coordination.ChildSubBudgetLedger[i].ReservedTokens += maxTokens
+			coordination.ChildSubBudgetLedger[i].ReservedRequests += maxRequests
+			coordination.ChildSubBudgetLedger[i].Settled = false
+			return
+		}
+	}
+	coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger, ChildSubBudgetLedgerEntry{
+		Key:              key,
+		ReservedTokens:   maxTokens,
+		ReservedRequests: maxRequests,
+	})
+}
+
+func RollbackChildSubBudgetReservation(coordination *ParentCoordination, key string) {
+	if coordination == nil {
+		return
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	for i := range coordination.ChildSubBudgetLedger {
+		entry := coordination.ChildSubBudgetLedger[i]
+		if entry.Key != key {
+			continue
+		}
+		if entry.ReservedTokens > 0 {
+			coordination.AllocatedChildTokens -= entry.ReservedTokens
+			if coordination.AllocatedChildTokens < 0 {
+				coordination.AllocatedChildTokens = 0
+			}
+		}
+		if entry.ReservedRequests > 0 {
+			coordination.AllocatedChildRequests -= entry.ReservedRequests
+			if coordination.AllocatedChildRequests < 0 {
+				coordination.AllocatedChildRequests = 0
+			}
+		}
+		coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger[:i], coordination.ChildSubBudgetLedger[i+1:]...)
+		return
+	}
+}
+
+// SettleParentChildSubBudget idempotently reconciles a delegated child's spent
+// tokens/requests and reserved sub-budget allocation into ParentCoordination
+// and the parent session's EffectiveBudget. When releaseAllocated is false
+// (non-terminal pause or human wait), unspent allocation stays reserved; when
+// releaseAllocated is true (terminal completion/failure/cancellation/crash),
+// remaining unspent allocation is released and the per-child entry is marked
+// settled so duplicate terminal settlements are safe no-ops.
+func (s *Store) SettleParentChildSubBudget(parentSessionID, queueJobID, childSessionID string, childBudget *EffectiveBudget, releaseAllocated bool) error {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	if s == nil || parentSessionID == "" {
+		return nil
+	}
+	key := ChildSubBudgetKey(queueJobID, childSessionID)
+	altKey := ""
+	if strings.TrimSpace(queueJobID) != "" && strings.TrimSpace(childSessionID) != "" {
+		altKey = "child:" + strings.TrimSpace(childSessionID)
+	}
+	hasBudgetValues := childBudget != nil && (childBudget.MaxTokens > 0 || childBudget.MaxRequests > 0 || childBudget.UsedTokens > 0 || childBudget.TotalUsedTokens > 0 || childBudget.UsedRequests > 0 || childBudget.TotalUsedRequests > 0)
+	if !hasBudgetValues {
+		if key == "" {
+			return nil
+		}
+		existing, loadErr := s.LoadParentCoordination(parentSessionID)
+		if loadErr != nil {
+			return nil
+		}
+		found := false
+		for _, item := range existing.ChildSubBudgetLedger {
+			if (item.Key == key || (altKey != "" && item.Key == altKey)) && !item.Settled {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+
+	var totalTokens int64
+	var maxTokens int64
+	var totalReqs int
+	var maxReqs int
+	if childBudget != nil {
+		maxTokens = childBudget.MaxTokens
+		totalTokens = childBudget.TotalUsedTokens
+		if childBudget.UsedTokens > totalTokens {
+			totalTokens = childBudget.UsedTokens
+		}
+		if maxTokens > 0 && totalTokens > maxTokens {
+			totalTokens = maxTokens
+		}
+		maxReqs = childBudget.MaxRequests
+		totalReqs = childBudget.TotalUsedRequests
+		if childBudget.UsedRequests > totalReqs {
+			totalReqs = childBudget.UsedRequests
+		}
+		if maxReqs > 0 && totalReqs > maxReqs {
+			totalReqs = maxReqs
+		}
+	}
+
+	var deltaTokens int64
+	var deltaReqs int
+	_, _, err := s.MutateParentCoordination(parentSessionID, func(coordination *ParentCoordination) error {
+		deltaTokens = 0
+		deltaReqs = 0
+		if coordination.ParentSessionID == "" {
+			coordination.SchemaVersion = 1
+			coordination.ParentSessionID = parentSessionID
+			coordination.WaitMode = "wait-all"
+			coordination.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		if key == "" {
+			if releaseAllocated {
+				if maxTokens > 0 {
+					coordination.AllocatedChildTokens -= maxTokens
+					if coordination.AllocatedChildTokens < 0 {
+						coordination.AllocatedChildTokens = 0
+					}
+				}
+				if maxReqs > 0 {
+					coordination.AllocatedChildRequests -= maxReqs
+					if coordination.AllocatedChildRequests < 0 {
+						coordination.AllocatedChildRequests = 0
+					}
+				}
+			}
+			deltaTokens = totalTokens
+			deltaReqs = totalReqs
+			coordination.ConsumedChildTokens += deltaTokens
+			coordination.ConsumedChildRequests += deltaReqs
+			return nil
+		}
+
+		idx := -1
+		for i := range coordination.ChildSubBudgetLedger {
+			k := coordination.ChildSubBudgetLedger[i].Key
+			if k == key || (altKey != "" && k == altKey) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			initResTokens := maxTokens
+			if initResTokens > coordination.AllocatedChildTokens {
+				initResTokens = coordination.AllocatedChildTokens
+			}
+			if initResTokens < 0 {
+				initResTokens = 0
+			}
+			initResReqs := maxReqs
+			if initResReqs > coordination.AllocatedChildRequests {
+				initResReqs = coordination.AllocatedChildRequests
+			}
+			if initResReqs < 0 {
+				initResReqs = 0
+			}
+			coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger, ChildSubBudgetLedgerEntry{
+				Key:              key,
+				ReservedTokens:   initResTokens,
+				ReservedRequests: initResReqs,
+			})
+			idx = len(coordination.ChildSubBudgetLedger) - 1
+		}
+
+		entry := &coordination.ChildSubBudgetLedger[idx]
+		if entry.Settled {
+			return nil
+		}
+		if totalTokens > entry.ConsumedTokens {
+			deltaTokens = totalTokens - entry.ConsumedTokens
+		}
+		if totalReqs > entry.ConsumedRequests {
+			deltaReqs = totalReqs - entry.ConsumedRequests
+		}
+
+		fromReserveTokens := deltaTokens
+		if fromReserveTokens > entry.ReservedTokens {
+			fromReserveTokens = entry.ReservedTokens
+		}
+		if fromReserveTokens > 0 {
+			entry.ReservedTokens -= fromReserveTokens
+			coordination.AllocatedChildTokens -= fromReserveTokens
+		}
+		if releaseAllocated && entry.ReservedTokens > 0 {
+			coordination.AllocatedChildTokens -= entry.ReservedTokens
+			entry.ReservedTokens = 0
+		}
+		if coordination.AllocatedChildTokens < 0 {
+			coordination.AllocatedChildTokens = 0
+		}
+		entry.ConsumedTokens += deltaTokens
+		coordination.ConsumedChildTokens += deltaTokens
+
+		fromReserveReqs := deltaReqs
+		if fromReserveReqs > entry.ReservedRequests {
+			fromReserveReqs = entry.ReservedRequests
+		}
+		if fromReserveReqs > 0 {
+			entry.ReservedRequests -= fromReserveReqs
+			coordination.AllocatedChildRequests -= fromReserveReqs
+		}
+		if releaseAllocated && entry.ReservedRequests > 0 {
+			coordination.AllocatedChildRequests -= entry.ReservedRequests
+			entry.ReservedRequests = 0
+		}
+		if coordination.AllocatedChildRequests < 0 {
+			coordination.AllocatedChildRequests = 0
+		}
+		entry.ConsumedRequests += deltaReqs
+		coordination.ConsumedChildRequests += deltaReqs
+
+		if releaseAllocated {
+			entry.Settled = true
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if deltaTokens > 0 || deltaReqs > 0 {
+		if parentMeta, loadErr := s.LoadMetadata(parentSessionID); loadErr == nil && parentMeta.EffectiveBudget != nil {
+			pb := CloneEffectiveBudget(parentMeta.EffectiveBudget)
+			AddEffectiveBudgetUsage(pb, deltaTokens, deltaReqs, 0, time.Now().UTC())
+			parentMeta.EffectiveBudget = pb
+			_ = s.SaveMetadata(parentMeta.ID, parentMeta)
+		}
+	}
+	return nil
 }
 
 func (s *Store) RestoreParentCoordination(sessionID string, snapshot ParentCoordinationSnapshot) error {
@@ -5340,6 +5603,7 @@ func (s *Store) ensureTerminalQueueJobParentState(job QueueJob) error {
 			}
 			return err
 		}
+		s.settleTerminalQueueJobSubBudgetBestEffort(job)
 		return nil
 	}
 	eventType := "queue.job.completed"
@@ -5355,7 +5619,18 @@ func (s *Store) ensureTerminalQueueJobParentState(job QueueJob) error {
 		}
 		return err
 	}
+	s.settleTerminalQueueJobSubBudgetBestEffort(job)
 	return nil
+}
+
+func (s *Store) settleTerminalQueueJobSubBudgetBestEffort(job QueueJob) {
+	budget := job.EffectiveBudget
+	if strings.TrimSpace(job.SessionID) != "" {
+		if childMeta, err := s.LoadMetadata(job.SessionID); err == nil && childMeta.EffectiveBudget != nil {
+			budget = childMeta.EffectiveBudget
+		}
+	}
+	_ = s.SettleParentChildSubBudget(job.ParentSessionID, job.ID, job.SessionID, budget, true)
 }
 
 func (s *Store) ensureQueueLifecycleEvent(job QueueJob, eventType string) error {
@@ -6650,6 +6925,19 @@ func validateParentCoordination(sessionID string, coordination ParentCoordinatio
 	}
 	if coordination.DeliveryWatermarkSeq < 0 || coordination.NextReportSeq < 0 || coordination.AllocatedChildTokens < 0 || coordination.ConsumedChildTokens < 0 || coordination.AllocatedChildRequests < 0 || coordination.ConsumedChildRequests < 0 {
 		return errors.New("parent coordination watermark and sub-budget counters must be non-negative")
+	}
+	seenLedgerKeys := make(map[string]struct{}, len(coordination.ChildSubBudgetLedger))
+	for _, entry := range coordination.ChildSubBudgetLedger {
+		if strings.TrimSpace(entry.Key) == "" {
+			return errors.New("parent coordination child_sub_budget_ledger key is required")
+		}
+		if entry.ReservedTokens < 0 || entry.ConsumedTokens < 0 || entry.ReservedRequests < 0 || entry.ConsumedRequests < 0 {
+			return errors.New("parent coordination child_sub_budget_ledger counters must be non-negative")
+		}
+		if _, dup := seenLedgerKeys[entry.Key]; dup {
+			return fmt.Errorf("duplicate parent coordination child_sub_budget_ledger key %q", entry.Key)
+		}
+		seenLedgerKeys[entry.Key] = struct{}{}
 	}
 	if strings.TrimSpace(coordination.LastDeliveredAt) != "" {
 		if _, err := time.Parse(time.RFC3339Nano, coordination.LastDeliveredAt); err != nil {

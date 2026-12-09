@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -198,6 +199,11 @@ func ValidateTaskBlockerReceipt(receipt *TaskBlockerReceipt) error {
 	if strings.TrimSpace(receipt.Reason) == "" {
 		return errors.New("blocker receipt reason is required")
 	}
+	if strings.TrimSpace(receipt.TranscriptPointer) != "" {
+		if cleaned, ok := CleanRelativePath(receipt.TranscriptPointer); !ok || cleaned != receipt.TranscriptPointer {
+			return fmt.Errorf("blocker receipt transcript_pointer %q must be a clean relative path", receipt.TranscriptPointer)
+		}
+	}
 	if _, err := time.Parse(time.RFC3339Nano, receipt.CreatedAt); err != nil {
 		return fmt.Errorf("blocker receipt created_at must be RFC3339Nano: %w", err)
 	}
@@ -205,6 +211,23 @@ func ValidateTaskBlockerReceipt(receipt *TaskBlockerReceipt) error {
 		return err
 	}
 	return nil
+}
+
+// CleanRelativePath normalizes raw into a forward-slash relative path and
+// rejects blank, ".", absolute, volume-prefixed, and ".."-escaping paths.
+func CleanRelativePath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || filepath.IsAbs(trimmed) || filepath.VolumeName(trimmed) != "" {
+		return "", false
+	}
+	if len(trimmed) >= 2 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) && trimmed[1] == ':' {
+		return "", false
+	}
+	cleaned := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
 }
 
 func ValidateTaskReport(report *TaskReport) error {
@@ -246,6 +269,14 @@ func ValidateTaskReport(report *TaskReport) error {
 	}
 	if strings.TrimSpace(report.TranscriptPointer) == "" {
 		return errors.New("task report transcript_pointer is required")
+	}
+	if cleaned, ok := CleanRelativePath(report.TranscriptPointer); !ok || cleaned != report.TranscriptPointer {
+		return fmt.Errorf("task report transcript_pointer %q must be a clean relative path", report.TranscriptPointer)
+	}
+	for _, touched := range report.TouchedWorkspacePaths {
+		if cleaned, ok := CleanRelativePath(touched); !ok || cleaned != touched {
+			return fmt.Errorf("task report touched_workspace_paths entry %q must be a clean workspace-relative path", touched)
+		}
 	}
 	if _, err := time.Parse(time.RFC3339Nano, report.CreatedAt); err != nil {
 		return fmt.Errorf("task report created_at must be RFC3339Nano: %w", err)

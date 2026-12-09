@@ -40,7 +40,7 @@ func parseOptionalSubBudgetFlags(maxTokens int64, maxRequests int, leaseTTLRaw s
 }
 
 func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "timeout", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"background", "json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "timeout", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"background", "json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("delegate", flag.ContinueOnError)
 	var (
 		agentName     = flagSet.String("agent", "", "Child agent name")
@@ -59,6 +59,7 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		maxTokens     = flagSet.Int64("max-tokens", 0, "Per-child token sub-budget cap")
 		maxRequests   = flagSet.Int("max-requests", 0, "Per-child request sub-budget cap")
 		leaseTTLRaw   = flagSet.String("lease-ttl", "", "Per-child wall-clock lease TTL as positive seconds or Go duration")
+		allowBuiltin  = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
 	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental delegate <parent-session-id> <prompt> [flags]"); err != nil || helped {
 		return err
@@ -83,8 +84,11 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	callCtx := ctx
@@ -214,7 +218,7 @@ func queueCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 }
 
 func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"parent", "agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "mode", "wait-mode", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"parent", "agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "mode", "wait-mode", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("queue submit", flag.ContinueOnError)
 	var (
 		parentSessionID = flagSet.String("parent", "", "Parent session ID")
@@ -234,6 +238,7 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		maxTokens       = flagSet.Int64("max-tokens", 0, "Per-child token sub-budget cap")
 		maxRequests     = flagSet.Int("max-requests", 0, "Per-child request sub-budget cap")
 		leaseTTLRaw     = flagSet.String("lease-ttl", "", "Per-child wall-clock lease TTL as positive seconds or Go duration")
+		allowBuiltin    = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
 	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue submit [flags] <prompt>"); err != nil || helped {
 		return err
@@ -250,8 +255,11 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	job, err := runner.QueueSubmit(ctx, runtime.QueueSubmitRequest{
@@ -356,15 +364,16 @@ func queueShowCommand(args []string, stdout, stderr io.Writer) error {
 }
 
 func queueWorkerCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"config", "poll-ms"}, []string{"once", "json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"config", "poll-ms"}, []string{"once", "json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("queue worker", flag.ContinueOnError)
 	var (
-		configPath = flagSet.String("config", "", "Path to config file")
-		once       = flagSet.Bool("once", false, "Process at most one queued job and exit")
-		pollMS     = flagSet.Int("poll-ms", 1000, "Worker poll interval in milliseconds (must be > 0 unless --once)")
-		jsonMode   = flagSet.Bool("json", false, "Output JSON")
+		configPath   = flagSet.String("config", "", "Path to config file")
+		once         = flagSet.Bool("once", false, "Process at most one queued job and exit")
+		pollMS       = flagSet.Int("poll-ms", 1000, "Worker poll interval in milliseconds (must be > 0 unless --once)")
+		jsonMode     = flagSet.Bool("json", false, "Output JSON")
+		allowBuiltin = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
-	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue worker [--once] [--poll-ms ms] [--config path] [--json]"); err != nil || helped {
+	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue worker [--once] [--poll-ms ms] [--config path] [--allow-builtin-config] [--json]"); err != nil || helped {
 		return err
 	}
 	if !*once && *pollMS <= 0 {
@@ -374,8 +383,11 @@ func queueWorkerCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	process := func() (bool, error) {

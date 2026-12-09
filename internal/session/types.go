@@ -342,29 +342,39 @@ type ProcessOwnerClue struct {
 }
 
 type ParentCoordination struct {
-	SchemaVersion                int      `json:"schema_version"`
-	ParentSessionID              string   `json:"parent_session_id"`
-	WaitMode                     string   `json:"wait_mode"`
-	UnresolvedChildSessions      []string `json:"unresolved_child_sessions,omitempty"`
-	UnresolvedQueueJobs          []string `json:"unresolved_queue_jobs,omitempty"`
-	WaitingApprovalChildSessions []string `json:"waiting_approval_child_sessions,omitempty"`
-	WaitingApprovalQueueJobs     []string `json:"waiting_approval_queue_jobs,omitempty"`
-	CompletedChildSessions       []string `json:"completed_child_sessions,omitempty"`
-	CompletedQueueJobs           []string `json:"completed_queue_jobs,omitempty"`
-	FailedChildSessions          []string `json:"failed_child_sessions,omitempty"`
-	FailedQueueJobs              []string `json:"failed_queue_jobs,omitempty"`
-	CancelledChildSessions       []string `json:"cancelled_child_sessions,omitempty"`
-	CancelledQueueJobs           []string `json:"cancelled_queue_jobs,omitempty"`
-	DeliveryWatermarkSeq         int64    `json:"delivery_watermark_seq,omitempty"`
-	NextReportSeq                int64    `json:"next_report_seq,omitempty"`
-	LastDeliveredAt              string   `json:"last_delivered_at,omitempty"`
-	DeliveredReportKeys          []string `json:"delivered_report_keys,omitempty"`
-	AllocatedChildTokens         int64    `json:"allocated_child_tokens,omitempty"`
-	ConsumedChildTokens          int64    `json:"consumed_child_tokens,omitempty"`
-	AllocatedChildRequests       int      `json:"allocated_child_requests,omitempty"`
-	ConsumedChildRequests        int      `json:"consumed_child_requests,omitempty"`
-	Parked                       bool     `json:"parked,omitempty"`
-	UpdatedAt                    string   `json:"updated_at"`
+	SchemaVersion                int                         `json:"schema_version"`
+	ParentSessionID              string                      `json:"parent_session_id"`
+	WaitMode                     string                      `json:"wait_mode"`
+	UnresolvedChildSessions      []string                    `json:"unresolved_child_sessions,omitempty"`
+	UnresolvedQueueJobs          []string                    `json:"unresolved_queue_jobs,omitempty"`
+	WaitingApprovalChildSessions []string                    `json:"waiting_approval_child_sessions,omitempty"`
+	WaitingApprovalQueueJobs     []string                    `json:"waiting_approval_queue_jobs,omitempty"`
+	CompletedChildSessions       []string                    `json:"completed_child_sessions,omitempty"`
+	CompletedQueueJobs           []string                    `json:"completed_queue_jobs,omitempty"`
+	FailedChildSessions          []string                    `json:"failed_child_sessions,omitempty"`
+	FailedQueueJobs              []string                    `json:"failed_queue_jobs,omitempty"`
+	CancelledChildSessions       []string                    `json:"cancelled_child_sessions,omitempty"`
+	CancelledQueueJobs           []string                    `json:"cancelled_queue_jobs,omitempty"`
+	DeliveryWatermarkSeq         int64                       `json:"delivery_watermark_seq,omitempty"`
+	NextReportSeq                int64                       `json:"next_report_seq,omitempty"`
+	LastDeliveredAt              string                      `json:"last_delivered_at,omitempty"`
+	DeliveredReportKeys          []string                    `json:"delivered_report_keys,omitempty"`
+	ChildSubBudgetLedger         []ChildSubBudgetLedgerEntry `json:"child_sub_budget_ledger,omitempty"`
+	AllocatedChildTokens         int64                       `json:"allocated_child_tokens,omitempty"`
+	ConsumedChildTokens          int64                       `json:"consumed_child_tokens,omitempty"`
+	AllocatedChildRequests       int                         `json:"allocated_child_requests,omitempty"`
+	ConsumedChildRequests        int                         `json:"consumed_child_requests,omitempty"`
+	Parked                       bool                        `json:"parked,omitempty"`
+	UpdatedAt                    string                      `json:"updated_at"`
+}
+
+type ChildSubBudgetLedgerEntry struct {
+	Key              string `json:"key"`
+	ReservedTokens   int64  `json:"reserved_tokens,omitempty"`
+	ConsumedTokens   int64  `json:"consumed_tokens,omitempty"`
+	ReservedRequests int    `json:"reserved_requests,omitempty"`
+	ConsumedRequests int    `json:"consumed_requests,omitempty"`
+	Settled          bool   `json:"settled,omitempty"`
 }
 
 type ParentCoordinationSnapshot struct {
