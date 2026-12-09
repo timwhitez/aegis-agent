@@ -14,12 +14,12 @@ import { Disclosure } from '../../ui/Disclosure.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import {
   activeHandleView, checkpointView, parentCoordinationView, pendingSteers, providerAttemptStats,
-  providerFailureClass, providerOptionRows, providerRetryCount, recentProviderAttempts, relatedSessions, requiredArtifactRows,
+  providerFailureClass, providerOptionRows, providerRetryCount, recentProviderAttempts, relatedSessions, requiredArtifactRows, taskReportView,
 } from './inspector-model.js';
 import {
   CopyValue, Fact, Facts, Metrics, Notice, Raw, RawChips, Section, SessionLink, StatusPill, TimeText, num, statusText, text,
 } from './parts.js';
-import { BudgetInspector, CheckpointCard, CoordinationCard, NotificationCard } from './cards.js';
+import { BudgetInspector, CheckpointCard, CoordinationCard, NotificationCard, TaskReportCard } from './cards.js';
 
 const FAILURE_TITLES = {
   authRouting: () => t('inspector.failure.authRouting'),
@@ -246,6 +246,7 @@ export function OverviewTab({ mode = 'panel' }) {
   const state = detail.state || {};
   const coordination = parentCoordinationView(detail);
   const checkpoint = checkpointView(detail);
+  const taskReport = taskReportView(detail);
   const notifications = maybeArray(detail.background_notifications).slice(-3).reverse();
   const notificationTotal = maybeArray(detail.background_notifications).length;
   return html`<div class="insp-tab insp-overview" data-testid="inspector-overview">
@@ -258,6 +259,9 @@ export function OverviewTab({ mode = 'panel' }) {
     <${RunSection} detail=${detail} />
     ${meta.effective_budget ? html`<${Section} title=${t('inspector.budget.title')} testId="inspector-budget-section">
       <${BudgetInspector} budget=${meta.effective_budget} pauseReason=${state.pause_reason || ''} />
+    <//>` : null}
+    ${taskReport ? html`<${Section} title=${t('inspector.handoff.title')} testId="inspector-handoff-section">
+      <${TaskReportCard} view=${taskReport} />
     <//>` : null}
     <${AttemptsSection} detail=${detail} />
     <${ArtifactsSection} detail=${detail} />

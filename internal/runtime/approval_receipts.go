@@ -492,6 +492,7 @@ func (r *Runner) PrepareApprovalOperation(ctx context.Context, req ContinueReque
 	}
 	req = captured
 	var release func()
+	childLease := req.ChildResumeLease
 	err = r.store.WithApprovalLock(req.SessionID, func(scoped *session.Store) error {
 		if err := validateApprovalOperationPayloads(scoped, req.SessionID); err != nil {
 			return err
@@ -577,6 +578,12 @@ func (r *Runner) PrepareApprovalOperation(ctx context.Context, req ContinueReque
 			if err := ValidateContinueTarget(meta, original); err != nil {
 				return err
 			}
+			if strings.TrimSpace(meta.ParentSessionID) != "" && childLease == nil && !req.childSlotPreAcquired {
+				childLease, err = r.acquireChildResumeSlotForMeta(meta)
+				if err != nil {
+					return err
+				}
+			}
 			identity, _ := session.ProcessIdentity(os.Getpid())
 			record := approvalPreparationRecord{SchemaVersion: 1, SessionID: req.SessionID, Target: *req.ApprovalTarget, Snapshot: snapshot, OriginalState: original, PreparedState: original, Phase: "validated", CompletedPhase: "validated", ClaimUpdatedAt: time.Now().UTC().Format(time.RFC3339Nano), OwnerPID: os.Getpid(), OwnerIdentity: identity, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 			op = &approvalOperationContext{Payload: newApprovalOperationPayload(record)}
@@ -596,6 +603,14 @@ func (r *Runner) PrepareApprovalOperation(ctx context.Context, req ContinueReque
 				return err
 			}
 			op.Receipt = receipt
+		}
+		if childLease == nil && !req.childSlotPreAcquired {
+			if targetMeta, mErr := scoped.LoadMetadata(req.SessionID); mErr == nil && strings.TrimSpace(targetMeta.ParentSessionID) != "" {
+				childLease, err = r.acquireChildResumeSlotForMeta(targetMeta)
+				if err != nil {
+					return err
+				}
+			}
 		}
 		release, err = r.acquireRunSlot(req.SessionID)
 		if err != nil {
@@ -681,13 +696,24 @@ func (r *Runner) PrepareApprovalOperation(ctx context.Context, req ContinueReque
 		prepared.runner = r
 		prepared.originalState = op.Payload.Preparation.OriginalState
 		prepared.releaseRunSlot = release
+		prepared.childLease = childLease
 		prepared.operation = op
 		result.Prepared = prepared
 		result.Replay = false
 		return nil
 	})
-	if result.Prepared == nil && release != nil {
-		release()
+	if result.Prepared == nil {
+		if release != nil {
+			release()
+		}
+		if childLease != nil {
+			if curState, sErr := r.store.LoadState(req.SessionID); sErr == nil && isTerminalSessionStatus(curState.Status) {
+				if curMeta, mErr := r.store.LoadMetadata(req.SessionID); mErr == nil {
+					_ = r.settleChildResumeLease(childLease, curMeta, RunResult{SessionID: req.SessionID, Status: curState.Status, LastError: curState.LastError}, err, nil)
+				}
+			}
+			_ = childLease.Rollback()
+		}
 	}
 	return result, err
 }

@@ -46,6 +46,14 @@ func registerActiveSessionRunner(store *session.Store, sessionID string, runner 
 	}
 }
 
+func hasActiveChildHandle(store *session.Store, sessionID string) bool {
+	key := activeSessionKey(store, sessionID)
+	activeSessionRunners.Lock()
+	runner := activeSessionRunners.items[key]
+	activeSessionRunners.Unlock()
+	return runner != nil
+}
+
 func interruptRegisteredChild(store *session.Store, sessionID string) bool {
 	key := activeSessionKey(store, sessionID)
 	activeSessionRunners.Lock()

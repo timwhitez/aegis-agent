@@ -108,6 +108,10 @@
 - `--mode`
 - `--wait-mode`
 - `--json`
+- `--worker-profile`
+- `--max-tokens`
+- `--max-requests`
+- `--lease-ttl`
 - `--isolation`
 - `--isolation-root`
 
@@ -274,6 +278,8 @@ job claim 通过 `process_start_id` + `worker_pid` + `heartbeat_at` 记录持有
 - session budget 同步到 linked job 时，在 claim lock 内读取最新 canonical job，仅更新 effective budget 与更新时间，不根据尚未恢复的 child state reconcile，也不在锁外用旧整份 job rollback。claim 后、child continue 前的预算镜像必须保留 running claim/lease；publication 失败的 job-budget rollback 仍在同一锁内完成，session snapshot rollback 的失败必须向调用者报告。
 - parent 通过 `agent_prompt.budget_extension` 才能开始下一 attempt；extension 可追加 turns/active runtime、延长 deadline 或清除维度，并写 durable extension/resume events。没有解除 exhausted dimension 的 resume 直接拒绝。
 - parent 对 budget-paused linked blocked job 调用 `agent_stop` 时，job 转为 `cancelled` terminal、从 unresolved jobs 移除并更新 notification；child 保留原始 paused/budget reason。
+- 每子会话 `sub_budget`（`max_tokens`、`max_requests`、`lease_ttl_sec`、`heartbeat_ttl_ms`）触发上限或心跳租约过期时，child 直接干净收敛为 `failed` 并落盘 `blocker-receipt.json` 与有界 `task-report.json`，父会话剩余预算不被超支吞噬。
+- child 进入人工审批/提问等待（`plan_approval`、`plan_input`、`model_wait`）时立即释放 direct reservation 或 running queue 槽位（转为 `blocked`、`stop_reason=awaiting_human_input`），使排队的 FIFO job 无需等待人工操作即可被 claim；父会话回合边界通过 `parent-coordination.json` 持久化投递水位按 `waiting_approval -> blocked -> failed -> completed -> running` 单次合并投递。
 
 ### 5.9 active child cap 与取消
 

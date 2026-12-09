@@ -354,6 +354,8 @@ type ContinueRequest struct {
 	PlanInputAnswers       []session.PlanModeInputAnswer
 	Source                 string
 	BudgetExtensionApplied bool
+	ChildResumeLease       *ChildResumeLease
+	childSlotPreAcquired   bool
 }
 
 const continueSourceBackground = "background"
@@ -584,7 +586,7 @@ func (r *Runner) Start(ctx context.Context, req StartRequest) (RunResult, error)
 	if err := r.notifySessionActive(meta); err != nil {
 		return r.failBeforeRun(meta.ID, state, "prepare", err)
 	}
-	r.setPlanInputAvailability(meta.ID, req.PlanInputHandler != nil || !req.PlanInputUnavailable)
+	r.setPlanInputAvailability(meta.ID, req.PlanInputHandler != nil || (!req.PlanInputUnavailable && strings.TrimSpace(meta.ParentSessionID) == ""))
 	defer r.clearPlanInputAvailability(meta.ID)
 	r.setPlanOnly(meta.ID, req.PlanOnly)
 	defer r.clearPlanOnly(meta.ID)
@@ -963,6 +965,111 @@ func resolveProviderAndModel(cfg *config.Config, parentMeta *session.SessionMeta
 	return providerName, model, providerCfg, nil
 }
 
+func resolveDelegatedProviderAndModel(
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	providerOverride string,
+	modelOverride string,
+	workerProfile string,
+	agentRole string,
+) (string, string, config.Provider, session.ProviderOptions, error) {
+	trimmedProfile := strings.TrimSpace(workerProfile)
+	if trimmedProfile == "" || strings.EqualFold(trimmedProfile, "default") {
+		explicitProv := normalizeProviderOverride(providerOverride)
+		if cfg != nil && !cfg.AllowBuiltinConfig() && explicitProv != "" {
+			if _, ok := cfg.Providers[explicitProv]; !ok {
+				return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("unknown provider: %s", explicitProv)
+			}
+			if cfg.ProviderSource(explicitProv) == config.ProviderSourceBuiltin {
+				return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q is not configured in loaded config; select a configured provider or pass --allow-builtin-config", explicitProv)
+			}
+		}
+		pName, mName, pCfg, err := resolveProviderAndModel(cfg, parentMeta, providerOverride, modelOverride, agentRole)
+		if err != nil {
+			return "", "", config.Provider{}, session.ProviderOptions{}, err
+		}
+		if cfg != nil && !cfg.AllowBuiltinConfig() && cfg.ProviderSource(pName) == config.ProviderSourceBuiltin {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q is not configured in loaded config; select a configured provider or pass --allow-builtin-config", pName)
+		}
+		return pName, mName, pCfg, session.ProviderOptions{}, nil
+	}
+	if cfg == nil {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("cannot resolve worker model profile %q without configuration", trimmedProfile)
+	}
+	explicitProv := normalizeProviderOverride(providerOverride)
+	explicitModel := normalizeModelOverride(modelOverride)
+
+	if profile, ok := cfg.WorkerModelProfile(trimmedProfile); ok {
+		targetProvider := firstNonEmpty(explicitProv, strings.ToLower(strings.TrimSpace(profile.Provider)))
+		if targetProvider == "" {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q must specify a configured provider", trimmedProfile)
+		}
+		if explicitProv != "" && strings.TrimSpace(profile.Provider) != "" && explicitProv != strings.ToLower(strings.TrimSpace(profile.Provider)) {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q does not match worker model profile %q provider %q", explicitProv, trimmedProfile, profile.Provider)
+		}
+		providerCfg, err := cfg.ProviderConfig(targetProvider)
+		if err != nil {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q: %w", trimmedProfile, err)
+		}
+		if !cfg.AllowBuiltinConfig() && cfg.ProviderSource(targetProvider) == config.ProviderSourceBuiltin {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q references unconfigured builtin provider %q", trimmedProfile, targetProvider)
+		}
+		configuredModel := firstNonEmpty(strings.TrimSpace(profile.Model), strings.TrimSpace(providerCfg.Model))
+		if configuredModel == "" {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q has no configured model", trimmedProfile)
+		}
+		if explicitModel != "" && explicitModel != configuredModel {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("model %q does not match worker model profile %q configured model %q", explicitModel, trimmedProfile, configuredModel)
+		}
+		if strings.TrimSpace(profile.APIProvider) != "" {
+			providerCfg.APIProvider = strings.TrimSpace(profile.APIProvider)
+		}
+		if strings.TrimSpace(profile.BaseURL) != "" {
+			providerCfg.BaseURL = strings.TrimSpace(profile.BaseURL)
+		}
+		profileOpts := session.ProviderOptions{
+			APIProvider:        strings.TrimSpace(profile.APIProvider),
+			BaseURL:            strings.TrimSpace(profile.BaseURL),
+			ReasoningEffort:    strings.TrimSpace(profile.ReasoningEffort),
+			OutputConfigEffort: strings.TrimSpace(profile.OutputConfigEffort),
+			MaxOutputTokens:    profile.MaxOutputTokens,
+		}
+		return targetProvider, configuredModel, providerCfg, profileOpts, nil
+	}
+
+	profProvider := trimmedProfile
+	profModel := ""
+	if slash := strings.IndexByte(trimmedProfile, '/'); slash >= 0 {
+		profProvider = trimmedProfile[:slash]
+		profModel = strings.TrimSpace(trimmedProfile[slash+1:])
+	}
+	profProvider = strings.ToLower(strings.TrimSpace(profProvider))
+	if profProvider == "" {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("invalid worker model profile %q", trimmedProfile)
+	}
+	if explicitProv != "" && explicitProv != profProvider {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q does not match worker model profile %q", explicitProv, trimmedProfile)
+	}
+	providerCfg, ok := cfg.Providers[profProvider]
+	if !ok {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("unknown worker model profile %q", trimmedProfile)
+	}
+	if !cfg.AllowBuiltinConfig() && cfg.ProviderSource(profProvider) == config.ProviderSourceBuiltin {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q is not configured in loaded config", trimmedProfile)
+	}
+	configuredModel := strings.TrimSpace(providerCfg.Model)
+	if configuredModel == "" {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q has no configured model", trimmedProfile)
+	}
+	if profModel != "" && profModel != configuredModel {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model %q is not configured for profile %q (configured: %q)", profModel, profProvider, configuredModel)
+	}
+	if explicitModel != "" && explicitModel != configuredModel {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("model %q does not match worker model profile %q configured model %q", explicitModel, trimmedProfile, configuredModel)
+	}
+	return profProvider, configuredModel, providerCfg, session.ProviderOptions{}, nil
+}
+
 func resolvedChildProviderOptions(cfg *config.Config, parentMeta *session.SessionMetadata, providerName, modelName string, providerCfg config.Provider, agentRole, providerOverride string, requested session.ProviderOptions) (session.ProviderOptions, error) {
 	defaults, err := resolvedProviderOptions(providerName, providerCfg, session.ProviderOptions{})
 	if err != nil {
@@ -1035,8 +1142,22 @@ func (r *Runner) Continue(ctx context.Context, req ContinueRequest) (RunResult, 
 // continueWithPreparation shares the existing recovery and message preparation
 // with synchronous approval admission. A preparation runner owns a scoped Store,
 // and returns before registering an active runner or starting any provider.
-func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueRequest, prepared **PreparedApproval) (RunResult, error) {
-	meta, err := r.store.LoadMetadata(req.SessionID)
+func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueRequest, prepared **PreparedApproval) (result RunResult, runErr error) {
+	childLease := req.ChildResumeLease
+	claimed := false
+	var meta session.SessionMetadata
+	defer func() {
+		if childLease == nil || childLease.isClosed() {
+			return
+		}
+		if !claimed {
+			_ = childLease.Rollback()
+			return
+		}
+		runErr = errors.Join(runErr, r.settleChildResumeLease(childLease, meta, result, runErr, nil))
+	}()
+	var err error
+	meta, err = r.store.LoadMetadata(req.SessionID)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -1070,6 +1191,12 @@ func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueReques
 	}
 	metadataBeforeOverride := meta
 	if prepared == nil {
+		if !req.CancelPlan && strings.TrimSpace(meta.ParentSessionID) != "" && !req.childSlotPreAcquired && childLease == nil {
+			childLease, err = r.acquireChildResumeSlotForMeta(meta)
+			if err != nil {
+				return RunResult{}, err
+			}
+		}
 		releaseRunSlot, err := r.acquireRunSlot(meta.ID)
 		if err != nil {
 			return RunResult{}, err
@@ -1165,6 +1292,7 @@ func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueReques
 		}
 		return RunResult{}, err
 	}
+	claimed = true
 	if err := r.recordApprovalPreparation("run_claimed", state); err != nil {
 		return r.failBeforeRun(meta.ID, state, "prepare", err)
 	}
@@ -1209,6 +1337,23 @@ func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueReques
 		}
 		if err := r.appendEvent(meta.ID, "session.awaiting_input", state.Phase, map[string]any{"reason": "plan_cancelled"}); err != nil {
 			return RunResult{}, fmt.Errorf("record session.awaiting_input event for plan_cancelled: %w", err)
+		}
+		if strings.TrimSpace(meta.ParentSessionID) != "" {
+			_, _ = buildAndPersistChildTaskReport(r.store, meta, state, "", "Plan Mode cancelled.", nil, nil)
+			_, _, _ = r.store.MutateParentCoordination(meta.ParentSessionID, func(coordination *session.ParentCoordination) error {
+				if coordination.ParentSessionID == "" {
+					return nil
+				}
+				coordination.WaitingApprovalChildSessions = removeString(coordination.WaitingApprovalChildSessions, meta.ID)
+				if strings.TrimSpace(meta.QueueJobID) != "" {
+					coordination.WaitingApprovalQueueJobs = removeString(coordination.WaitingApprovalQueueJobs, meta.QueueJobID)
+				}
+				return nil
+			})
+			_, _, _ = r.store.ReconcileSessionQueueJob(meta.ID)
+		}
+		if childLease != nil {
+			_ = childLease.Rollback()
 		}
 		_ = writeSessionSummary(r.store, meta.ID)
 		return RunResult{SessionID: meta.ID, Status: state.Status, FinalText: "Plan Mode cancelled."}, nil
@@ -1316,12 +1461,22 @@ func (r *Runner) continueWithPreparation(ctx context.Context, req ContinueReques
 	if err := r.notifySessionActive(meta); err != nil {
 		return r.failBeforeRun(meta.ID, state, "prepare", err)
 	}
-	r.setPlanInputAvailability(meta.ID, req.PlanInputHandler != nil || !req.PlanInputUnavailable)
+	r.setPlanInputAvailability(meta.ID, req.PlanInputHandler != nil || (!req.PlanInputUnavailable && strings.TrimSpace(meta.ParentSessionID) == ""))
 	defer r.clearPlanInputAvailability(meta.ID)
-	result, err := r.runExisting(ctx, meta, state, req.SystemOverride, req.PlanInputHandler)
+	runCtx := ctx
+	stopHeartbeat := func() error { return nil }
+	if childLease != nil && childLease.queueJobID != "" {
+		runCtx, stopHeartbeat = r.startQueueJobHeartbeat(ctx, childLease.queueJobID, childLease.parentSessionID)
+	}
+	result, err = r.runExisting(runCtx, meta, state, req.SystemOverride, req.PlanInputHandler)
+	heartbeatErr := stopHeartbeat()
+	err = errors.Join(err, heartbeatErr)
 	r.notifySessionInactive(meta, result, err)
 	if err != nil && result.SessionID == "" {
-		return r.failBeforeRun(meta.ID, state, "prepare", err)
+		result, err = r.failBeforeRun(meta.ID, state, "prepare", err)
+	}
+	if childLease != nil {
+		err = errors.Join(err, r.settleChildResumeLease(childLease, meta, result, err, heartbeatErr))
 	}
 	return result, err
 }

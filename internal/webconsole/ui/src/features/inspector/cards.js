@@ -33,6 +33,8 @@ export function BudgetInspector({ budget, pauseReason = '' }) {
   }
   const rows = [
     view.turns ? { label: t('inspector.budget.turns'), limit: num(view.turns.limit), used: num(view.turns.used), remaining: num(view.turns.remaining) } : null,
+    view.tokens ? { label: t('inspector.budget.tokens'), limit: num(view.tokens.limit), used: num(view.tokens.used), remaining: num(view.tokens.remaining) } : null,
+    view.requests ? { label: t('inspector.budget.requests'), limit: num(view.requests.limit), used: num(view.requests.used), remaining: num(view.requests.remaining) } : null,
     view.runtime ? { label: t('inspector.budget.activeRuntime'), limit: duration(view.runtime.limit), used: duration(view.runtime.used), remaining: duration(view.runtime.remaining) } : null,
   ].filter(Boolean);
   return html`<div class="insp-budget" data-testid="inspector-budget">
@@ -50,6 +52,7 @@ export function BudgetInspector({ budget, pauseReason = '' }) {
     <${Facts}>
       <${Fact} label=${t('inspector.budget.status')}>${text({ key: 'budgetStatus.' + view.status, params: { fallback: statusText(view.status) } })}<//>
       <${Fact} label=${t('inspector.budget.attempt')}>${view.attempt ? num(view.attempt) : null}<//>
+      <${Fact} label=${t('inspector.budget.leaseExpires')}>${view.leaseExpiresAt ? html`<${TimeText} at=${view.leaseExpiresAt} />` : null}<//>
       <${Fact} label=${t('inspector.budget.deadline')}>${view.deadline ? html`<${TimeText} at=${view.deadline} />` : null}<//>
       <${Fact} label=${t('inspector.budget.totals')}>${view.totals.turns || view.totals.runtime ? t('inspector.budget.totalsValue', { turns: num(view.totals.turns), runtime: duration(view.totals.runtime) }) : null}<//>
       <${Fact} label=${t('inspector.budget.checkpoint')}>${view.checkpointAt ? html`<span><${TimeText} at=${view.checkpointAt} /> · ${view.leaseOpen ? t('inspector.budget.leaseOpen') : t('inspector.budget.leaseClosed')}</span>` : null}<//>
@@ -75,11 +78,12 @@ export function IdList({ label, ids, link = false, mode }) {
 /** Parent coordination: this session waiting on its children / queue jobs. */
 export function CoordinationCard({ view, mode }) {
   if (!view) return null;
-  const counts = ['unresolved', 'completed', 'failed', 'cancelled']
-    .filter((name) => view.counts[name][0] || view.counts[name][1])
+  const counts = ['unresolved', 'waitingApproval', 'completed', 'failed', 'cancelled']
+    .filter((name) => view.counts[name] && (view.counts[name][0] || view.counts[name][1]))
     .map((name) => ({ name, children: view.counts[name][0], jobs: view.counts[name][1] }));
   const countLabel = {
     unresolved: t('inspector.coord.unresolved'),
+    waitingApproval: t('inspector.coord.waitingApproval'),
     completed: t('inspector.coord.completed'),
     failed: t('inspector.coord.failed'),
     cancelled: t('inspector.coord.cancelled'),
@@ -91,6 +95,7 @@ export function CoordinationCard({ view, mode }) {
     </header>
     <p class="insp-card-meta">
       <span class="insp-meta-label">${t('inspector.coord.waitMode')}</span> <${Raw}>${view.waitMode}<//>
+      ${view.deliveryWatermarkSeq ? html`<span class="insp-sep" aria-hidden="true">·</span><span>${t('inspector.coord.watermark', { seq: num(view.deliveryWatermarkSeq) })}</span>` : null}
       ${view.updatedAt ? html`<span class="insp-sep" aria-hidden="true">·</span><${TimeText} at=${view.updatedAt} />` : null}
     </p>
     ${counts.length ? html`<ul class="insp-count-list" role="list">${counts.map((item) => html`<li>
@@ -151,6 +156,25 @@ export function NotificationCard({ item, mode }) {
   </article>`;
 }
 
+/** Structured child <task-report> handoff card. */
+export function TaskReportCard({ view }) {
+  if (!view) return null;
+  return html`<article class="insp-card" data-testid="inspector-task-report">
+    <header class="insp-card-head">
+      <span class="insp-card-title">${t('inspector.handoff.title')}</span>
+      <${StatusPill} status=${view.status} />
+    </header>
+    ${view.originalGoal ? html`<p class="insp-card-meta"><span class="insp-meta-label">${t('inspector.handoff.goal')}</span> <${Raw}>${view.originalGoal}<//></p>` : null}
+    ${view.blocker ? html`<p class="insp-card-copy is-error"><span class="insp-meta-label">${t('inspector.handoff.blocker')}</span> <${Raw}>${view.blocker.code ? '[' + view.blocker.code + '] ' : ''}${view.blocker.reason}<//></p>` : null}
+    <p class="insp-card-meta">
+      ${view.criteriaTotal ? html`<span>${t('inspector.handoff.criteria', { done: num(view.criteriaDone), total: num(view.criteriaTotal) })}</span>` : null}
+      ${view.replyTruncated ? html`<span class="insp-sep" aria-hidden="true">·</span><span>${t('inspector.handoff.truncated', { tokens: num(view.originalTokens) })}</span>` : null}
+      ${view.transcriptPointer ? html`<span class="insp-sep" aria-hidden="true">·</span><span class="insp-meta-label">${t('inspector.handoff.transcript')}</span> <${Raw} class="insp-mono">${view.transcriptPointer}<//>` : null}
+    </p>
+    <${RawChips} values=${view.touchedPaths} />
+  </article>`;
+}
+
 /** Merged child session / queue job row (subAgentRowView output). */
 export function SubAgentCard({ row, mode, currentSessionId = '' }) {
   const phase = row.phase?.key ? text(row.phase) : '';
@@ -173,6 +197,11 @@ export function SubAgentCard({ row, mode, currentSessionId = '' }) {
       ${row.jobId ? html`<span><span class="insp-meta-label">${t('inspector.agents.job')}</span> <span class="insp-raw insp-mono" translate="no" title=${row.jobId}>${shortId(row.jobId)}</span></span>` : null}
       ${row.mode ? html`<span class="insp-sep" aria-hidden="true">·</span><${Raw}>${row.mode}<//>` : null}
     </p>
+    ${row.taskReport?.replyTruncated || row.taskReport?.transcriptPointer || row.taskReport?.criteriaTotal ? html`<p class="insp-card-meta">
+      ${row.taskReport.criteriaTotal ? html`<span>${t('inspector.handoff.criteria', { done: num(row.taskReport.criteriaDone), total: num(row.taskReport.criteriaTotal) })}</span>` : null}
+      ${row.taskReport.replyTruncated ? html`<span class="insp-sep" aria-hidden="true">·</span><span>${t('inspector.handoff.truncated', { tokens: num(row.taskReport.originalTokens) })}</span>` : null}
+      ${row.taskReport.transcriptPointer ? html`<span class="insp-sep" aria-hidden="true">·</span><span class="insp-meta-label">${t('inspector.handoff.transcript')}</span> <${Raw} class="insp-mono">${row.taskReport.transcriptPointer}<//>` : null}
+    </p>` : null}
     <${RawChips} values=${row.visiblePaths} />
     ${row.sessionId || (row.parentSessionId && row.parentSessionId !== currentSessionId) ? html`<div class="insp-card-actions">
       ${row.sessionId ? html`<${SessionLink} id=${row.sessionId} mode=${mode} testId="inspector-agent-open">${t('inspector.openChild')}<//>` : null}

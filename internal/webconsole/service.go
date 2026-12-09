@@ -210,6 +210,7 @@ type launchHandle struct {
 	startedAt      string
 	processStartID string
 	pid            int
+	lifecycleOwned bool
 }
 
 type workerPool struct {
@@ -288,6 +289,7 @@ type SessionDetailResponse struct {
 	ProviderAttempts        []session.ProviderAttempt        `json:"provider_attempts,omitempty"`
 	LongRunCheckpoint       *session.LongRunCheckpoint       `json:"longrun_checkpoint,omitempty"`
 	ParentCoordination      *session.ParentCoordination      `json:"parent_coordination,omitempty"`
+	TaskReport              *session.TaskReport              `json:"task_report,omitempty"`
 	TaskBoard               session.TaskBoard                `json:"task_board"`
 	Children                ChildrenResponse                 `json:"children"`
 	BackgroundNotifications []session.BackgroundNotification `json:"background_notifications"`
@@ -1656,6 +1658,10 @@ func (s *Service) sessionDetail(sessionID string, limit int) (SessionDetailRespo
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return SessionDetailResponse{}, fmt.Errorf("load parent-coordination.json: %w", err)
 	}
+	taskReportPtr, err := s.store.LoadTaskReportOptional(sessionID)
+	if err != nil {
+		return SessionDetailResponse{}, fmt.Errorf("load task-report.json: %w", err)
+	}
 	approval, err := s.store.LoadApprovalSnapshot(sessionID)
 	if err != nil {
 		return SessionDetailResponse{}, err
@@ -1711,6 +1717,7 @@ func (s *Service) sessionDetail(sessionID string, limit int) (SessionDetailRespo
 		ProviderAttempts:        providerAttempts,
 		LongRunCheckpoint:       checkpointPtr,
 		ParentCoordination:      parentCoordinationPtr,
+		TaskReport:              taskReportPtr,
 		TaskBoard:               session.BuildTaskBoard(todo, tasks),
 		Children:                children,
 		BackgroundNotifications: background,
@@ -2864,10 +2871,22 @@ func (s *Service) handleContinueSession(w http.ResponseWriter, r *http.Request, 
 	}
 	runner := runtime.NewRunner(cfg)
 	runner.SetRunLifecycleHooks(s.runLifecycleHooks())
+	var childLease *runtime.ChildResumeLease
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		var slotErr error
+		childLease, slotErr = runner.AcquireChildResumeSlot(sessionID)
+		if slotErr != nil {
+			writeError(w, http.StatusConflict, webContinueError(slotErr))
+			return
+		}
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	handle := newLaunchHandle(sessionID, runner, cancel)
 	if err := s.addHandle(handle); err != nil {
 		cancel()
+		if childLease != nil {
+			_ = childLease.Rollback()
+		}
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, errSessionAlreadyActive) {
 			status = http.StatusConflict
@@ -2877,13 +2896,14 @@ func (s *Service) handleContinueSession(w http.ResponseWriter, r *http.Request, 
 	}
 	s.trackLaunch(func() {
 		result, err := runner.Continue(runCtx, runtime.ContinueRequest{
-			SessionID:      sessionID,
-			Message:        req.Message,
-			Provider:       req.Provider,
-			Model:          req.Model,
-			SystemOverride: req.SystemOverride,
-			PlanMode:       planModeDraft,
-			Source:         session.PlanModeSourceWeb,
+			SessionID:        sessionID,
+			Message:          req.Message,
+			Provider:         req.Provider,
+			Model:            req.Model,
+			SystemOverride:   req.SystemOverride,
+			PlanMode:         planModeDraft,
+			Source:           session.PlanModeSourceWeb,
+			ChildResumeLease: childLease,
 		})
 		s.finishHandle(handle, launchOutcome{result: result, err: err})
 	})
@@ -3144,12 +3164,25 @@ func (s *Service) launchPlanModeContinue(ctx context.Context, sessionID string, 
 		return errSessionAlreadyActive
 	}
 	runner := runtime.NewRunner(cfg)
+	runner.SetRunLifecycleHooks(s.runLifecycleHooks())
+	var childLease *runtime.ChildResumeLease
+	if !req.CancelPlan && strings.TrimSpace(meta.ParentSessionID) != "" {
+		var slotErr error
+		childLease, slotErr = runner.AcquireChildResumeSlot(sessionID)
+		if slotErr != nil {
+			return slotErr
+		}
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	handle := newLaunchHandle(sessionID, runner, cancel)
 	if err := s.addHandle(handle); err != nil {
 		cancel()
+		if childLease != nil {
+			_ = childLease.Rollback()
+		}
 		return err
 	}
+	req.ChildResumeLease = childLease
 	s.trackLaunch(func() {
 		result, err := runner.Continue(runCtx, req)
 		s.finishHandle(handle, launchOutcome{result: result, err: err})
@@ -3194,7 +3227,7 @@ func planModeActionStatus(err error) int {
 	if errors.Is(err, session.ErrMissingApprovalRequestID) {
 		return http.StatusBadRequest
 	}
-	if errors.Is(err, session.ErrApprovalReceiptUnverifiable) || errors.Is(err, session.ErrApprovalReceiptCapacity) {
+	if errors.Is(err, session.ErrApprovalReceiptUnverifiable) || errors.Is(err, session.ErrApprovalReceiptCapacity) || errors.Is(err, runtime.ErrChildSlotCapacity) {
 		return http.StatusConflict
 	}
 	if isStoreIDClientError(err) || strings.Contains(err.Error(), "invalid approval request id") {
@@ -3770,13 +3803,26 @@ func (s *Service) runLifecycleHooks() runtime.RunLifecycleHooks {
 			if !webConsoleShouldTrackChildSession(meta) {
 				return nil
 			}
+			s.mu.RLock()
+			existing, ok := s.handles[meta.ID]
+			s.mu.RUnlock()
+			if ok && existing != nil && existing.runner == runner {
+				return nil
+			}
 			handle := newLaunchHandle(meta.ID, runner, func() {
 				_ = runner.InterruptWithReason(meta.ID, "manual_stop")
 			})
+			handle.lifecycleOwned = true
 			return s.addHandle(handle)
 		},
 		OnSessionInactive: func(meta session.SessionMetadata, runner *runtime.Runner, result runtime.RunResult, err error) {
 			if !webConsoleShouldTrackChildSession(meta) {
+				return
+			}
+			s.mu.RLock()
+			existing, ok := s.handles[meta.ID]
+			s.mu.RUnlock()
+			if ok && existing != nil && existing.runner == runner && !existing.lifecycleOwned {
 				return
 			}
 			s.finishHandleForSession(meta.ID, runner, launchOutcome{result: result, err: err})

@@ -17,14 +17,37 @@ import (
 	"aegis-agent/internal/session"
 )
 
+func parseOptionalSubBudgetFlags(maxTokens int64, maxRequests int, leaseTTLRaw string) (*session.ChildSubBudget, error) {
+	if maxTokens < 0 || maxRequests < 0 {
+		return nil, fmt.Errorf("sub-budget flags must be non-negative")
+	}
+	leaseDuration, err := parseTimeoutDuration(leaseTTLRaw)
+	if err != nil {
+		return nil, fmt.Errorf("--lease-ttl: %w", err)
+	}
+	leaseTTLSec := int(leaseDuration / time.Second)
+	if leaseDuration > 0 && leaseTTLSec == 0 {
+		leaseTTLSec = 1
+	}
+	if maxTokens == 0 && maxRequests == 0 && leaseTTLSec == 0 {
+		return nil, nil
+	}
+	return &session.ChildSubBudget{
+		MaxTokens:   maxTokens,
+		MaxRequests: maxRequests,
+		LeaseTTLSec: leaseTTLSec,
+	}, nil
+}
+
 func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"agent", "role", "provider", "model", "config", "workdir", "system", "timeout", "isolation", "isolation-root"}, []string{"background", "json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "timeout", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"background", "json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("delegate", flag.ContinueOnError)
 	var (
 		agentName     = flagSet.String("agent", "", "Child agent name")
 		agentRole     = flagSet.String("role", "", "Child agent role (default, explorer, generator, evaluator, planner)")
 		providerName  = flagSet.String("provider", "", "Provider profile override")
 		model         = flagSet.String("model", "", "Model override")
+		workerProfile = flagSet.String("worker-profile", "", "Explicitly configured worker model profile")
 		configPath    = flagSet.String("config", "", "Path to config file")
 		workdir       = flagSet.String("workdir", "", "Working directory override")
 		system        = flagSet.String("system", "", "System prompt override")
@@ -33,11 +56,19 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		jsonMode      = flagSet.Bool("json", false, "Output JSON")
 		isolationMode = flagSet.String("isolation", "", isolationModeFlagUsage)
 		isolationRoot = flagSet.String("isolation-root", "", "Isolation root directory")
+		maxTokens     = flagSet.Int64("max-tokens", 0, "Per-child token sub-budget cap")
+		maxRequests   = flagSet.Int("max-requests", 0, "Per-child request sub-budget cap")
+		leaseTTLRaw   = flagSet.String("lease-ttl", "", "Per-child wall-clock lease TTL as positive seconds or Go duration")
+		allowBuiltin  = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
 	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental delegate <parent-session-id> <prompt> [flags]"); err != nil || helped {
 		return err
 	}
 	timeoutDuration, err := parseTimeoutDuration(*timeoutRaw)
+	if err != nil {
+		return err
+	}
+	subBudget, err := parseOptionalSubBudgetFlags(*maxTokens, *maxRequests, *leaseTTLRaw)
 	if err != nil {
 		return err
 	}
@@ -53,8 +84,11 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	callCtx := ctx
@@ -70,12 +104,14 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 		AgentRole:       *agentRole,
 		Provider:        *providerName,
 		Model:           *model,
+		WorkerProfile:   *workerProfile,
 		Workdir:         *workdir,
 		SystemOverride:  *system,
 		Background:      *background,
 		Mode:            session.ModeExec,
 		IsolationMode:   *isolationMode,
 		IsolationRoot:   *isolationRoot,
+		SubBudget:       subBudget,
 	})
 	if err != nil {
 		return sanitizeCLISessionErr(runner.Store(), parentSessionID, err)
@@ -90,6 +126,12 @@ func delegateCommand(ctx context.Context, args []string, stdout, stderr io.Write
 	_, _ = fmt.Fprintf(stdout, "child session: %s (%s)\n", result.SessionID, result.Status)
 	if strings.TrimSpace(result.Workdir) != "" {
 		_, _ = fmt.Fprintf(stdout, "workdir: %s\n", result.Workdir)
+	}
+	if result.TaskReport != nil && result.TaskReport.Blocker != nil {
+		_, _ = fmt.Fprintf(stdout, "blocker: [%s] %s\n", result.TaskReport.Blocker.Code, result.TaskReport.Blocker.Reason)
+	}
+	if result.TaskReport != nil && result.TaskReport.ReplyTruncated && strings.TrimSpace(result.TaskReport.TranscriptPointer) != "" {
+		_, _ = fmt.Fprintf(stdout, "transcript: %s\n", result.TaskReport.TranscriptPointer)
 	}
 	if strings.TrimSpace(result.FinalText) != "" {
 		_, _ = fmt.Fprintln(stdout, result.FinalText)
@@ -176,7 +218,7 @@ func queueCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 }
 
 func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"parent", "agent", "role", "provider", "model", "config", "workdir", "system", "mode", "wait-mode", "isolation", "isolation-root"}, []string{"json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"parent", "agent", "role", "provider", "model", "worker-profile", "config", "workdir", "system", "mode", "wait-mode", "isolation", "isolation-root", "max-tokens", "max-requests", "lease-ttl"}, []string{"json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("queue submit", flag.ContinueOnError)
 	var (
 		parentSessionID = flagSet.String("parent", "", "Parent session ID")
@@ -184,6 +226,7 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		agentRole       = flagSet.String("role", "", "Child agent role (default, explorer, generator, evaluator, planner)")
 		providerName    = flagSet.String("provider", "", "Provider profile override")
 		model           = flagSet.String("model", "", "Model override")
+		workerProfile   = flagSet.String("worker-profile", "", "Explicitly configured worker model profile")
 		configPath      = flagSet.String("config", "", "Path to config file")
 		workdir         = flagSet.String("workdir", "", "Working directory override")
 		system          = flagSet.String("system", "", "System prompt override")
@@ -192,8 +235,16 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		jsonMode        = flagSet.Bool("json", false, "Output JSON")
 		isolationMode   = flagSet.String("isolation", "", isolationModeFlagUsage)
 		isolationRoot   = flagSet.String("isolation-root", "", "Isolation root directory")
+		maxTokens       = flagSet.Int64("max-tokens", 0, "Per-child token sub-budget cap")
+		maxRequests     = flagSet.Int("max-requests", 0, "Per-child request sub-budget cap")
+		leaseTTLRaw     = flagSet.String("lease-ttl", "", "Per-child wall-clock lease TTL as positive seconds or Go duration")
+		allowBuiltin    = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
 	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue submit [flags] <prompt>"); err != nil || helped {
+		return err
+	}
+	subBudget, err := parseOptionalSubBudgetFlags(*maxTokens, *maxRequests, *leaseTTLRaw)
+	if err != nil {
 		return err
 	}
 	prompt, err := resolvePrompt(flagSet.Args(), os.Stdin)
@@ -204,8 +255,11 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	job, err := runner.QueueSubmit(ctx, runtime.QueueSubmitRequest{
@@ -215,12 +269,14 @@ func queueSubmitCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		AgentRole:       *agentRole,
 		Provider:        *providerName,
 		Model:           *model,
+		WorkerProfile:   *workerProfile,
 		Workdir:         *workdir,
 		SystemOverride:  *system,
 		Mode:            *mode,
 		WaitMode:        *waitMode,
 		IsolationMode:   *isolationMode,
 		IsolationRoot:   *isolationRoot,
+		SubBudget:       subBudget,
 	})
 	if err != nil {
 		if strings.TrimSpace(*parentSessionID) != "" {
@@ -308,15 +364,16 @@ func queueShowCommand(args []string, stdout, stderr io.Writer) error {
 }
 
 func queueWorkerCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	args = normalizeInterspersedFlags(args, []string{"config", "poll-ms"}, []string{"once", "json", "help", "h"})
+	args = normalizeInterspersedFlags(args, []string{"config", "poll-ms"}, []string{"once", "json", "allow-builtin-config", "help", "h"})
 	flagSet := flag.NewFlagSet("queue worker", flag.ContinueOnError)
 	var (
-		configPath = flagSet.String("config", "", "Path to config file")
-		once       = flagSet.Bool("once", false, "Process at most one queued job and exit")
-		pollMS     = flagSet.Int("poll-ms", 1000, "Worker poll interval in milliseconds (must be > 0 unless --once)")
-		jsonMode   = flagSet.Bool("json", false, "Output JSON")
+		configPath   = flagSet.String("config", "", "Path to config file")
+		once         = flagSet.Bool("once", false, "Process at most one queued job and exit")
+		pollMS       = flagSet.Int("poll-ms", 1000, "Worker poll interval in milliseconds (must be > 0 unless --once)")
+		jsonMode     = flagSet.Bool("json", false, "Output JSON")
+		allowBuiltin = flagSet.Bool("allow-builtin-config", false, "Explicitly admit builtin provider defaults when no config file loaded")
 	)
-	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue worker [--once] [--poll-ms ms] [--config path] [--json]"); err != nil || helped {
+	if helped, err := parseFlagSet(flagSet, args, stdout, stderr, "usage: aegis-agent experimental queue worker [--once] [--poll-ms ms] [--config path] [--allow-builtin-config] [--json]"); err != nil || helped {
 		return err
 	}
 	if !*once && *pollMS <= 0 {
@@ -326,8 +383,11 @@ func queueWorkerCommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err != nil {
 		return err
 	}
-	runner, _, err := experimentalRunnerLoader(*configPath, cwd)
+	runner, cfg, err := experimentalRunnerLoader(*configPath, cwd)
 	if err != nil {
+		return err
+	}
+	if err := admitProviderConfig(cfg, *allowBuiltin); err != nil {
 		return err
 	}
 	process := func() (bool, error) {

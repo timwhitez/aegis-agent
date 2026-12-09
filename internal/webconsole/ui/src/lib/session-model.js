@@ -66,9 +66,11 @@
  *     tasks.blockedBy {count} | tasks.blocks {count}
  *   files.partial | files.disclosure
  *   budget.unknown | budget.offSnapshotted | budget.attempt {attempt} |
- *     budget.turns {used, limit, remaining} | budget.active {usedSec, limitSec,
- *     remainingSec} | budget.checkpointLeaseOpen|checkpointLeaseClosed {at} |
- *     budget.crashRecovery|crashRecoveryAt {value, at} | budget.deadline {at}
+ *     budget.turns {used, limit, remaining} | budget.tokens {used, limit,
+ *     remaining} | budget.requests {used, limit, remaining} | budget.active
+ *     {usedSec, limitSec, remainingSec} | budget.checkpointLeaseOpen|
+ *     checkpointLeaseClosed {at} | budget.crashRecovery|crashRecoveryAt
+ *     {value, at} | budget.lease {at} | budget.deadline {at}
  *   subagent.childAgent
  *   notification.fallbackTitle | notification.noFinalText |
  *     notification.pendingDelivery | notification.pendingHint
@@ -2125,6 +2127,18 @@ export function effectiveBudgetSummary(budget, pauseReason = '') {
     const remaining = budget.remaining_turns === undefined || budget.remaining_turns === null ? Math.max(0, limit - used) : Number(budget.remaining_turns || 0);
     parts.push({ key: 'budget.turns', params: { used, limit, remaining } });
   }
+  if (Number(budget.max_tokens || 0) > 0) {
+    const used = Number(budget.used_tokens || 0);
+    const limit = Number(budget.max_tokens);
+    const remaining = budget.remaining_tokens === undefined || budget.remaining_tokens === null ? Math.max(0, limit - used) : Number(budget.remaining_tokens || 0);
+    parts.push({ key: 'budget.tokens', params: { used, limit, remaining } });
+  }
+  if (Number(budget.max_requests || 0) > 0) {
+    const used = Number(budget.used_requests || 0);
+    const limit = Number(budget.max_requests);
+    const remaining = budget.remaining_requests === undefined || budget.remaining_requests === null ? Math.max(0, limit - used) : Number(budget.remaining_requests || 0);
+    parts.push({ key: 'budget.requests', params: { used, limit, remaining } });
+  }
   if (Number(budget.max_active_runtime_ms || 0) > 0) {
     const usedSec = Math.ceil(Number(budget.used_active_runtime_ms || 0) / 1000);
     const limitSec = Math.ceil(Number(budget.max_active_runtime_ms) / 1000);
@@ -2141,6 +2155,7 @@ export function effectiveBudgetSummary(budget, pauseReason = '') {
       parts.push({ key: budget.active_runtime_last_recovery_at ? 'budget.crashRecoveryAt' : 'budget.crashRecovery', params: { value, at: str(budget.active_runtime_last_recovery_at) } });
     }
   }
+  if (budget.lease_expires_at) parts.push({ key: 'budget.lease', params: { at: str(budget.lease_expires_at) } });
   if (budget.absolute_deadline_at) parts.push({ key: 'budget.deadline', params: { at: str(budget.absolute_deadline_at) } });
   const reason = str(pauseReason || budget.last_reason).trim();
   if (reason) parts.push({ raw: reason });
@@ -2149,16 +2164,43 @@ export function effectiveBudgetSummary(budget, pauseReason = '') {
   return { status: str(budget.status), parts };
 }
 
+/** Compact summary of a persisted <task-report> handoff contract. */
+export function taskReportSummary(report) {
+  if (!isPlainObject(report)) return null;
+  const checklist = maybeArray(report.criteria_checklist);
+  const done = checklist.filter((item) => ['completed', 'complete', 'done', 'met', 'passed'].includes(lower(item?.status))).length;
+  const blocker = isPlainObject(report.blocker) ? {
+    code: str(report.blocker.code),
+    reason: str(report.blocker.reason),
+    abandonment: report.blocker.abandonment === true,
+  } : null;
+  return {
+    taskId: str(report.task_id),
+    status: str(report.status),
+    replyTruncated: report.reply_truncated === true,
+    originalTokens: Number(report.original_reply_tokens || 0),
+    transcriptPointer: str(report.transcript_pointer),
+    touchedPaths: maybeArray(report.touched_workspace_paths).map(str).filter(Boolean).slice(0, 6),
+    criteriaTotal: checklist.length,
+    criteriaDone: done,
+    blocker,
+  };
+}
+
 /** View model of one sub-agent row ({session, job}). */
 export function subAgentRowView(row) {
   const sessionItem = row?.session || null;
   const job = row?.job || null;
   const status = subAgentDisplayStatus(sessionItem, job);
   const label = agentLabel(sessionItem?.agent_name || job?.agent_name, sessionItem?.agent_role || job?.agent_role) || shortId(sessionItem?.id || job?.id);
-  const error = str(sessionItem?.last_error || job?.last_error);
-  const finalText = str(job?.final_text || sessionItem?.final_text || sessionItem?.last_assistant_excerpt);
-  const budget = sessionItem?.effective_budget || job?.effective_budget || null;
+  const report = sessionItem?.task_report || job?.task_report || null;
+  const reportView = taskReportSummary(report);
+  const error = str(sessionItem?.last_error || job?.last_error || reportView?.blocker?.reason);
+  const finalText = str(report?.final_reply || job?.final_text || sessionItem?.final_text || sessionItem?.last_assistant_excerpt);
+  const budget = sessionItem?.effective_budget || job?.effective_budget || report?.effective_budget || null;
   const sessionId = str(sessionItem?.id || job?.session_id);
+  const touched = maybeArray(sessionItem?.visible_paths || job?.visible_paths);
+  const visiblePaths = (touched.length ? touched : maybeArray(reportView?.touchedPaths)).slice(0, 6);
   return {
     id: sessionId || str(job?.id),
     sessionId,
@@ -2174,7 +2216,8 @@ export function subAgentRowView(row) {
     error: error ? { raw: truncateText(error, 180) } : null,
     finalText: !error && finalText ? { raw: truncateText(finalText, 180) } : null,
     budget: budget ? effectiveBudgetSummary(budget, sessionItem?.pause_reason || budget.last_reason) : null,
-    visiblePaths: maybeArray(sessionItem?.visible_paths || job?.visible_paths).slice(0, 6),
+    taskReport: reportView,
+    visiblePaths,
     stoppable: Boolean(sessionId) && isStoppableSessionStatus(status),
     session: sessionItem,
     job
@@ -2215,8 +2258,9 @@ export function backgroundNotificationView(item) {
       deliveryStatus: item?.delivery_status ? { raw: str(item.delivery_status) } : null,
       sessionStatus: item?.session_status ? statusLabel(item.session_status) : null
     },
+    taskReport: taskReportSummary(item?.task_report),
     sessionId: str(item?.session_id),
-    visiblePaths: maybeArray(item?.visible_paths).slice(0, 6)
+    visiblePaths: (maybeArray(item?.visible_paths).length ? maybeArray(item?.visible_paths) : maybeArray(item?.task_report?.touched_workspace_paths)).slice(0, 6)
   };
 }
 

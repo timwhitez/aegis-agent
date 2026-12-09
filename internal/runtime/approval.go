@@ -25,6 +25,7 @@ type PreparedApproval struct {
 	originalState  session.State
 	req            ContinueRequest
 	releaseRunSlot func()
+	childLease     *ChildResumeLease
 	preparation    *approvalPreparationRecord
 	operation      *approvalOperationContext
 	consumed       bool
@@ -96,6 +97,9 @@ func (r *Runner) newApprovalPreparationRunner(scoped *session.Store) *Runner {
 func (r *Runner) AbortPreparedApproval(p *PreparedApproval, cause error) error {
 	if err := p.consume(r); err != nil {
 		return err
+	}
+	if p.childLease != nil {
+		defer func() { _ = p.childLease.Rollback() }()
 	}
 	defer p.releaseRunSlot()
 	return r.store.WithApprovalLock(p.meta.ID, func(scoped *session.Store) error {
@@ -197,25 +201,49 @@ func (r *Runner) RunPreparedApproval(ctx context.Context, p *PreparedApproval) (
 	})
 	if err != nil {
 		if targetChanged {
+			if p.childLease != nil {
+				_ = p.childLease.Rollback()
+			}
 			return reviewResult, err
 		}
 		// Generation conflicts leave the currently owned state untouched.
 		if errors.Is(err, session.ErrApprovalConflict) {
+			if p.childLease != nil {
+				_ = p.childLease.Rollback()
+			}
 			return RunResult{SessionID: p.meta.ID}, err
 		}
-		return r.failBeforeRun(p.meta.ID, p.state, "prepare", err)
+		failedRes, failedErr := r.failBeforeRun(p.meta.ID, p.state, "prepare", err)
+		if p.childLease != nil {
+			failedErr = errors.Join(failedErr, r.settleChildResumeLease(p.childLease, p.meta, failedRes, failedErr, nil))
+		}
+		return failedRes, failedErr
 	}
 	releaseActiveRegistration := registerActiveSessionRunner(r.store, p.meta.ID, r)
 	defer releaseActiveRegistration()
 	if err := r.notifySessionActive(p.meta); err != nil {
-		return r.failBeforeRun(p.meta.ID, p.state, "prepare", err)
+		failedRes, failedErr := r.failBeforeRun(p.meta.ID, p.state, "prepare", err)
+		if p.childLease != nil {
+			failedErr = errors.Join(failedErr, r.settleChildResumeLease(p.childLease, p.meta, failedRes, failedErr, nil))
+		}
+		return failedRes, failedErr
 	}
-	r.setPlanInputAvailability(p.meta.ID, p.req.PlanInputHandler != nil || !p.req.PlanInputUnavailable)
+	r.setPlanInputAvailability(p.meta.ID, p.req.PlanInputHandler != nil || (!p.req.PlanInputUnavailable && strings.TrimSpace(p.meta.ParentSessionID) == ""))
 	defer r.clearPlanInputAvailability(p.meta.ID)
-	result, err = r.runExisting(ctx, p.meta, p.state, p.req.SystemOverride, p.req.PlanInputHandler)
+	runCtx := ctx
+	stopHeartbeat := func() error { return nil }
+	if p.childLease != nil && p.childLease.queueJobID != "" {
+		runCtx, stopHeartbeat = r.startQueueJobHeartbeat(ctx, p.childLease.queueJobID, p.childLease.parentSessionID)
+	}
+	result, err = r.runExisting(runCtx, p.meta, p.state, p.req.SystemOverride, p.req.PlanInputHandler)
+	heartbeatErr := stopHeartbeat()
+	err = errors.Join(err, heartbeatErr)
 	r.notifySessionInactive(p.meta, result, err)
 	if err != nil && result.SessionID == "" {
 		result, err = r.failBeforeRun(p.meta.ID, p.state, "prepare", err)
+	}
+	if p.childLease != nil {
+		err = errors.Join(err, r.settleChildResumeLease(p.childLease, p.meta, result, err, heartbeatErr))
 	}
 	if journalErr := r.recordPreparedApprovalPhase(p, "settled", err); journalErr != nil {
 		err = errors.Join(err, journalErr)

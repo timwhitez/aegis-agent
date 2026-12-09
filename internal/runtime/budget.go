@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"aegis-agent/internal/config"
+	"aegis-agent/internal/provider"
 	"aegis-agent/internal/session"
 )
 
@@ -45,6 +46,8 @@ type childBudgetRun struct {
 	meta               session.SessionMetadata
 	activeStartedAt    time.Time
 	activeTimer        *time.Timer
+	heartbeatTimer     *time.Timer
+	heartbeatTTL       time.Duration
 	active             bool
 	accounted          bool
 	absoluteTurn       int
@@ -54,6 +57,7 @@ type childBudgetRun struct {
 	checkpointDone     chan struct{}
 	checkpointStopOnce sync.Once
 	checkpointCancel   context.CancelCauseFunc
+	heartbeatCancel    context.CancelCauseFunc
 	checkpointErr      error
 }
 
@@ -79,7 +83,281 @@ func newEffectiveChildBudget(cfg *config.Config, source string, startTurn int, c
 		createdAt,
 	)
 	budget.ActiveRuntimeCheckpointIntervalMS = int64(childBudgetActiveRuntimeCheckpointMS(cfg))
+	if policy.MaxTokens > 0 || policy.MaxRequests > 0 || policy.LeaseTTLSec > 0 || policy.HeartbeatTTLMS > 0 {
+		origSource := budget.Source
+		_ = session.ApplyChildSubBudget(budget, session.ChildSubBudget{
+			MaxTokens:      policy.MaxTokens,
+			MaxRequests:    policy.MaxRequests,
+			LeaseTTLSec:    policy.LeaseTTLSec,
+			HeartbeatTTLMS: policy.HeartbeatTTLMS,
+		}, startTurn, createdAt)
+		if strings.TrimSpace(origSource) != "" {
+			budget.Source = origSource
+		}
+	}
 	return budget
+}
+
+type parentRemainingBudget struct {
+	hasTokenLimit   bool
+	remainingTokens int64
+	hasRequestLimit bool
+	remainingReqs   int
+	hasLeaseLimit   bool
+	remainingSec    int64
+}
+
+func computeParentRemainingBudget(
+	parentMeta *session.SessionMetadata,
+	goal *session.SessionGoal,
+	coord *session.ParentCoordination,
+	now time.Time,
+) parentRemainingBudget {
+	var out parentRemainingBudget
+	if parentMeta == nil {
+		return out
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var coordAllocatedTokens, coordConsumedTokens int64
+	var coordAllocatedReqs, coordConsumedReqs int
+	if coord != nil {
+		coordAllocatedTokens = coord.AllocatedChildTokens
+		coordConsumedTokens = coord.ConsumedChildTokens
+		coordAllocatedReqs = coord.AllocatedChildRequests
+		coordConsumedReqs = coord.ConsumedChildRequests
+	}
+	if pb := parentMeta.EffectiveBudget; pb != nil {
+		if pb.MaxTokens > 0 {
+			usedTokens := pb.UsedTokens
+			if coordConsumedTokens > usedTokens {
+				usedTokens = coordConsumedTokens
+			}
+			rem := pb.MaxTokens - usedTokens - coordAllocatedTokens
+			out.hasTokenLimit = true
+			out.remainingTokens = rem
+		}
+		if pb.MaxRequests > 0 {
+			usedReqs := pb.UsedRequests
+			if coordConsumedReqs > usedReqs {
+				usedReqs = coordConsumedReqs
+			}
+			rem := pb.MaxRequests - usedReqs - coordAllocatedReqs
+			out.hasRequestLimit = true
+			out.remainingReqs = rem
+		}
+		if deadline, ok := session.EffectiveBudgetLeaseDeadline(pb); ok {
+			remSec := int64(deadline.Sub(now) / time.Second)
+			out.hasLeaseLimit = true
+			out.remainingSec = remSec
+		} else if deadline, ok := session.EffectiveBudgetDeadline(pb); ok {
+			remSec := int64(deadline.Sub(now) / time.Second)
+			out.hasLeaseLimit = true
+			out.remainingSec = remSec
+		} else if pb.MaxActiveRuntimeMS > 0 {
+			remSec := (pb.MaxActiveRuntimeMS - pb.UsedActiveRuntimeMS) / 1000
+			out.hasLeaseLimit = true
+			out.remainingSec = remSec
+		}
+	}
+	if goal != nil {
+		if goal.TokenBudget != nil && *goal.TokenBudget > 0 {
+			goalRem := *goal.TokenBudget - goal.TokensUsed - coordAllocatedTokens - coordConsumedTokens
+			if !out.hasTokenLimit || goalRem < out.remainingTokens {
+				out.hasTokenLimit = true
+				out.remainingTokens = goalRem
+			}
+		}
+		if goal.TimeBudgetSeconds != nil && *goal.TimeBudgetSeconds > 0 {
+			timeRem := *goal.TimeBudgetSeconds - goal.TimeUsedSeconds
+			if !out.hasLeaseLimit || timeRem < out.remainingSec {
+				out.hasLeaseLimit = true
+				out.remainingSec = timeRem
+			}
+		}
+	}
+	return out
+}
+
+func inspectParentRemainingBudget(store *session.Store, parentMeta *session.SessionMetadata, now time.Time) (parentRemainingBudget, error) {
+	if parentMeta == nil {
+		return parentRemainingBudget{}, nil
+	}
+	var coordPtr *session.ParentCoordination
+	var goalPtr *session.SessionGoal
+	if store != nil {
+		if coord, err := store.LoadParentCoordination(parentMeta.ID); err == nil {
+			coordPtr = &coord
+		}
+		if goal, err := loadGoalOptional(store, parentMeta.ID); err == nil {
+			goalPtr = goal
+		}
+	}
+	return computeParentRemainingBudget(parentMeta, goalPtr, coordPtr, now), nil
+}
+
+func validateAndApplyChildSubBudget(
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	parentRem parentRemainingBudget,
+	requested *session.ChildSubBudget,
+	createdAt time.Time,
+) (*session.EffectiveBudget, error) {
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	if requested != nil {
+		if requested.MaxTokens < 0 || requested.MaxRequests < 0 || requested.LeaseTTLSec < 0 || requested.HeartbeatTTLMS < 0 || requested.MaxTurns < 0 {
+			return nil, errors.New("child sub-budget limits must be non-negative")
+		}
+	}
+	budget := newEffectiveChildBudget(cfg, session.BudgetSourceRuntimeChild, 0, createdAt)
+	var effectiveSub session.ChildSubBudget
+	if requested != nil {
+		effectiveSub = *requested
+	}
+	hasExplicitSubBudget := requested != nil && (requested.MaxTokens > 0 || requested.MaxRequests > 0 || requested.LeaseTTLSec > 0 || requested.HeartbeatTTLMS > 0 || requested.MaxTurns > 0)
+	parentHasSubBudget := parentMeta != nil && parentMeta.EffectiveBudget != nil && (parentMeta.EffectiveBudget.MaxTokens > 0 || parentMeta.EffectiveBudget.MaxRequests > 0 || parentMeta.EffectiveBudget.MaxLeaseTTLMS > 0)
+
+	if hasExplicitSubBudget || parentHasSubBudget {
+		if parentRem.hasTokenLimit {
+			if effectiveSub.MaxTokens > 0 {
+				if effectiveSub.MaxTokens >= parentRem.remainingTokens {
+					return nil, fmt.Errorf("child sub-budget max_tokens (%d) must be a strict subset (< %d) of remaining parent token budget", effectiveSub.MaxTokens, parentRem.remainingTokens)
+				}
+			} else if parentHasSubBudget && parentMeta.EffectiveBudget.MaxTokens > 0 {
+				if parentRem.remainingTokens <= 1 {
+					return nil, fmt.Errorf("remaining parent token budget (%d) cannot allocate a strict child sub-budget", parentRem.remainingTokens)
+				}
+				effectiveSub.MaxTokens = parentRem.remainingTokens - 1
+			}
+		}
+		if parentRem.hasRequestLimit {
+			if effectiveSub.MaxRequests > 0 {
+				if effectiveSub.MaxRequests >= parentRem.remainingReqs {
+					return nil, fmt.Errorf("child sub-budget max_requests (%d) must be a strict subset (< %d) of remaining parent request budget", effectiveSub.MaxRequests, parentRem.remainingReqs)
+				}
+			} else if parentHasSubBudget && parentMeta.EffectiveBudget.MaxRequests > 0 {
+				if parentRem.remainingReqs <= 1 {
+					return nil, fmt.Errorf("remaining parent request budget (%d) cannot allocate a strict child sub-budget", parentRem.remainingReqs)
+				}
+				effectiveSub.MaxRequests = parentRem.remainingReqs - 1
+			}
+		}
+		if parentRem.hasLeaseLimit && effectiveSub.LeaseTTLSec > 0 {
+			if int64(effectiveSub.LeaseTTLSec) >= parentRem.remainingSec {
+				return nil, fmt.Errorf("child sub-budget lease_ttl_sec (%d) must be a strict subset (< %ds) of remaining parent lease/time budget", effectiveSub.LeaseTTLSec, parentRem.remainingSec)
+			}
+		}
+	}
+	if effectiveSub != (session.ChildSubBudget{}) {
+		if err := session.ApplyChildSubBudget(budget, effectiveSub, 0, createdAt); err != nil {
+			return nil, err
+		}
+	}
+	return budget, nil
+}
+
+func buildValidatedChildEffectiveBudget(
+	store *session.Store,
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	requested *session.ChildSubBudget,
+	createdAt time.Time,
+) (*session.EffectiveBudget, error) {
+	parentRem, err := inspectParentRemainingBudget(store, parentMeta, createdAt)
+	if err != nil {
+		return nil, err
+	}
+	return validateAndApplyChildSubBudget(cfg, parentMeta, parentRem, requested, createdAt)
+}
+
+// buildAndReserveChildEffectiveBudget validates < parentRem and atomically
+// reserves AllocatedChildTokens / AllocatedChildRequests inside a single locked
+// MutateParentCoordination transaction so concurrent child spawns/submissions
+// cannot over-allocate a parent's remaining token or request budget.
+func buildAndReserveChildEffectiveBudget(
+	store *session.Store,
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	queueJobID string,
+	childSessionID string,
+	requested *session.ChildSubBudget,
+	createdAt time.Time,
+) (*session.EffectiveBudget, func() error, error) {
+	noopRollback := func() error { return nil }
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	if store == nil || parentMeta == nil || strings.TrimSpace(parentMeta.ID) == "" {
+		budget, err := buildValidatedChildEffectiveBudget(store, cfg, parentMeta, requested, createdAt)
+		return budget, noopRollback, err
+	}
+	parentID := strings.TrimSpace(parentMeta.ID)
+	key := session.ChildSubBudgetKey(queueJobID, childSessionID)
+
+	// Fast path when neither parent limits nor child sub-budget caps require a
+	// token/request reservation write in parent-coordination.json.
+	prelimBudget, prelimErr := buildValidatedChildEffectiveBudget(store, cfg, parentMeta, requested, createdAt)
+	if prelimErr == nil && prelimBudget != nil && prelimBudget.MaxTokens <= 0 && prelimBudget.MaxRequests <= 0 {
+		goal, _ := loadGoalOptional(store, parentID)
+		hasParentCap := (parentMeta.EffectiveBudget != nil && (parentMeta.EffectiveBudget.MaxTokens > 0 || parentMeta.EffectiveBudget.MaxRequests > 0 || parentMeta.EffectiveBudget.MaxLeaseTTLMS > 0)) ||
+			(goal != nil && ((goal.TokenBudget != nil && *goal.TokenBudget > 0) || (goal.TimeBudgetSeconds != nil && *goal.TimeBudgetSeconds > 0)))
+		if !hasParentCap {
+			return prelimBudget, noopRollback, nil
+		}
+	}
+
+	var built *session.EffectiveBudget
+	var reserved bool
+	_, _, err := store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+		built = nil
+		reserved = false
+		latestParent := *parentMeta
+		if loaded, loadErr := store.LoadMetadata(parentID); loadErr == nil {
+			latestParent = loaded
+		}
+		goal, _ := loadGoalOptional(store, parentID)
+		parentRem := computeParentRemainingBudget(&latestParent, goal, coordination, createdAt)
+		candidate, validateErr := validateAndApplyChildSubBudget(cfg, &latestParent, parentRem, requested, createdAt)
+		if validateErr != nil {
+			return validateErr
+		}
+		built = candidate
+		if candidate.MaxTokens > 0 || candidate.MaxRequests > 0 {
+			if coordination.ParentSessionID == "" {
+				*coordination = newParentCoordination(parentID)
+			}
+			session.RecordChildSubBudgetReservation(coordination, key, candidate.MaxTokens, candidate.MaxRequests)
+			reserved = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, noopRollback, err
+	}
+	if !reserved || key == "" {
+		return built, noopRollback, nil
+	}
+	rollback := func() error {
+		_, _, rbErr := store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+			if coordination.ParentSessionID == "" {
+				return nil
+			}
+			session.RollbackChildSubBudgetReservation(coordination, key)
+			return nil
+		})
+		return rbErr
+	}
+	return built, rollback, nil
+}
+
+func settleParentChildSubBudgetSpend(store *session.Store, parentSessionID, queueJobID, childSessionID string, childBudget *session.EffectiveBudget, releaseAllocated bool) error {
+	if store == nil {
+		return nil
+	}
+	return store.SettleParentChildSubBudget(parentSessionID, queueJobID, childSessionID, childBudget, releaseAllocated)
 }
 
 func childBudgetActiveRuntimeCheckpointMS(cfg *config.Config) int {
@@ -158,6 +436,20 @@ func (e *Engine) beginChildBudgetRun(ctx context.Context, meta session.SessionMe
 		budget.ActiveRuntimeLeaseOpen = true
 		budget.ActiveRuntimeLeaseOwner = activeLeaseOwner
 	}
+	heartbeatTTL := time.Duration(0)
+	if budget.HeartbeatTTLMS > 0 {
+		heartbeatTTL = time.Duration(budget.HeartbeatTTLMS) * time.Millisecond
+		if !session.EffectiveBudgetHeartbeatExpired(budget, now) {
+			budget.HeartbeatAt = now.Format(time.RFC3339Nano)
+		}
+		hbInterval := heartbeatTTL / 3
+		if hbInterval < 25*time.Millisecond {
+			hbInterval = 25 * time.Millisecond
+		}
+		if checkpointInterval <= 0 || hbInterval < checkpointInterval {
+			checkpointInterval = hbInterval
+		}
+	}
 	session.RefreshEffectiveBudget(budget, state.Turn)
 	if err := persistEffectiveBudget(e.store, meta, budget); err != nil {
 		return ctx, func() {}, nil, fmt.Errorf("start child active-runtime lease: %w", err)
@@ -182,6 +474,7 @@ func (e *Engine) beginChildBudgetRun(ctx context.Context, meta session.SessionMe
 		active:             true,
 		absoluteTurn:       state.Turn,
 		checkpointInterval: checkpointInterval,
+		heartbeatTTL:       heartbeatTTL,
 		activeLeaseOwner:   activeLeaseOwner,
 	}
 	session.RefreshEffectiveBudget(budget, state.Turn)
@@ -190,12 +483,22 @@ func (e *Engine) beginChildBudgetRun(ctx context.Context, meta session.SessionMe
 	if absolute, ok := session.EffectiveBudgetDeadline(budget); ok {
 		runCtx, deadlineCancel = context.WithDeadlineCause(runCtx, absolute, childBudgetDeadlineCause{reason: session.ChildBudgetAbsoluteDeadlineExceededReason})
 	}
+	leaseCancel := func() {}
+	if leaseDeadline, ok := session.EffectiveBudgetLeaseDeadline(budget); ok {
+		runCtx, leaseCancel = context.WithDeadlineCause(runCtx, leaseDeadline, childBudgetDeadlineCause{reason: session.ChildBudgetLeaseExpiredReason})
+	}
 	var activeCancel context.CancelCauseFunc
 	if budget.RemainingActiveRuntime != nil {
 		runCtx, activeCancel = context.WithCancelCause(runCtx)
 		remaining := time.Duration(*budget.RemainingActiveRuntime) * time.Millisecond
 		run.activeTimer = time.AfterFunc(remaining, func() {
 			activeCancel(childBudgetDeadlineCause{reason: session.ChildBudgetActiveRuntimeExceededReason})
+		})
+	}
+	if heartbeatTTL > 0 {
+		runCtx, run.heartbeatCancel = context.WithCancelCause(runCtx)
+		run.heartbeatTimer = time.AfterFunc(heartbeatTTL, func() {
+			run.heartbeatCancel(childBudgetDeadlineCause{reason: session.ChildBudgetHeartbeatExpiredReason})
 		})
 	}
 	if checkpointInterval > 0 {
@@ -216,13 +519,20 @@ func (e *Engine) beginChildBudgetRun(ctx context.Context, meta session.SessionMe
 		if run.activeTimer != nil {
 			run.activeTimer.Stop()
 		}
+		if run.heartbeatTimer != nil {
+			run.heartbeatTimer.Stop()
+		}
 		run.mu.Unlock()
 		if activeCancel != nil {
 			activeCancel(context.Canceled)
 		}
+		if run.heartbeatCancel != nil {
+			run.heartbeatCancel(context.Canceled)
+		}
 		if run.checkpointCancel != nil {
 			run.checkpointCancel(context.Canceled)
 		}
+		leaseCancel()
 		deadlineCancel()
 	}, run, nil
 }
@@ -280,6 +590,10 @@ func (r *childBudgetRun) checkpointActiveRuntime() error {
 		r.mu.Unlock()
 		return nil
 	}
+	if r.engine != nil && r.engine.suppressChildBudgetHeartbeat && r.heartbeatTTL > 0 && r.meta.EffectiveBudget.MaxActiveRuntimeMS <= 0 {
+		r.mu.Unlock()
+		return nil
+	}
 	_, err := r.persistActiveRuntimeLocked(r.absoluteTurn, "", false)
 	if err != nil {
 		err = fmt.Errorf("persist child active-runtime checkpoint: %w", err)
@@ -301,6 +615,41 @@ func (r *childBudgetRun) checkpointActiveRuntime() error {
 		})
 	}
 	return err
+}
+
+func (e *Engine) accountChildSubBudgetTurn(meta *session.SessionMetadata, turn int, snapshot RequestBudgetSnapshot, result provider.TurnResult) (*session.EffectiveBudget, string, error) {
+	if meta == nil || strings.TrimSpace(meta.ParentSessionID) == "" || meta.EffectiveBudget == nil {
+		return nil, "", nil
+	}
+	if meta.EffectiveBudget.MaxTokens <= 0 && meta.EffectiveBudget.MaxRequests <= 0 && meta.EffectiveBudget.HeartbeatTTLMS <= 0 {
+		return meta.EffectiveBudget, "", nil
+	}
+	latestMeta, err := e.store.LoadMetadata(meta.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	budget := session.CloneEffectiveBudget(latestMeta.EffectiveBudget)
+	if budget == nil {
+		return nil, "", nil
+	}
+	turnTokens, known := result.Usage.TokenTotal()
+	if !known || turnTokens <= 0 {
+		estOut := session.EstimateTokensFromText(result.Text) + session.EstimateTokensFromText(result.Thinking)
+		turnTokens = int64(snapshot.EstimatedInputTokens + estOut)
+	}
+	now := timeNow().UTC()
+	if e.suppressChildBudgetHeartbeat {
+		savedHB := budget.HeartbeatAt
+		session.AddEffectiveBudgetUsage(budget, turnTokens, 1, turn, time.Time{})
+		budget.HeartbeatAt = savedHB
+	} else {
+		session.AddEffectiveBudgetUsage(budget, turnTokens, 1, turn, now)
+	}
+	if err := persistEffectiveBudget(e.store, latestMeta, budget); err != nil {
+		return nil, "", err
+	}
+	meta.EffectiveBudget = session.CloneEffectiveBudget(budget)
+	return budget, session.EffectiveBudgetExceededReason(budget, turn, now), nil
 }
 
 func childBudgetReasonFromContext(ctx context.Context) string {
@@ -342,9 +691,6 @@ func isContextCancellation(ctx context.Context, err error) bool {
 		return false
 	}
 	if ctx != nil && ctx.Err() != nil {
-		// Adapter layers may normalize a cancelled request into a provider or
-		// operation error. Once the run context has ended, its durable cause
-		// takes precedence over that wrapper.
 		return true
 	}
 	if errors.Is(err, context.Canceled) {
@@ -387,6 +733,9 @@ func (r *childBudgetRun) settle(absoluteTurn int, exhaustedReason string, includ
 	}
 	if r.activeTimer != nil {
 		r.activeTimer.Stop()
+	}
+	if r.heartbeatTimer != nil {
+		r.heartbeatTimer.Stop()
 	}
 	r.accounted = true
 	if includeCheckpointFailure {
@@ -444,6 +793,9 @@ func (r *childBudgetRun) pauseActive(absoluteTurn int) (*session.EffectiveBudget
 	if r.activeTimer != nil {
 		r.activeTimer.Stop()
 	}
+	if r.heartbeatTimer != nil {
+		r.heartbeatTimer.Stop()
+	}
 	r.accounted = true
 	return session.CloneEffectiveBudget(budget), r.checkpointErr
 }
@@ -461,7 +813,7 @@ func (r *childBudgetRun) persistActiveRuntimeLocked(absoluteTurn int, exhaustedR
 	if r.active {
 		session.AddEffectiveBudgetRuntime(budget, now.Sub(r.activeStartedAt), absoluteTurn)
 	}
-	if r.checkpointInterval > 0 {
+	if r.checkpointInterval > 0 && budget.MaxActiveRuntimeMS > 0 {
 		budget.ActiveRuntimeCheckpointIntervalMS = r.checkpointInterval.Milliseconds()
 		budget.ActiveRuntimeCheckpointAt = now.Format(time.RFC3339Nano)
 		budget.ActiveRuntimeLeaseOpen = !closeLease
@@ -469,6 +821,12 @@ func (r *childBudgetRun) persistActiveRuntimeLocked(absoluteTurn int, exhaustedR
 			budget.ActiveRuntimeLeaseOwner = ""
 		} else {
 			budget.ActiveRuntimeLeaseOwner = r.activeLeaseOwner
+		}
+	}
+	if r.heartbeatTTL > 0 && (r.engine == nil || !r.engine.suppressChildBudgetHeartbeat) {
+		budget.HeartbeatAt = now.Format(time.RFC3339Nano)
+		if !closeLease && r.heartbeatTimer != nil {
+			r.heartbeatTimer.Reset(r.heartbeatTTL)
 		}
 	}
 	if strings.TrimSpace(exhaustedReason) != "" {
@@ -514,14 +872,26 @@ func effectiveBudgetEventData(budget *session.EffectiveBudget) map[string]any {
 		"max_turns_per_attempt":                 budget.MaxTurnsPerAttempt,
 		"max_active_runtime_ms":                 budget.MaxActiveRuntimeMS,
 		"absolute_deadline_at":                  budget.AbsoluteDeadlineAt,
+		"max_tokens":                            budget.MaxTokens,
+		"max_requests":                          budget.MaxRequests,
+		"max_lease_ttl_ms":                      budget.MaxLeaseTTLMS,
+		"lease_expires_at":                      budget.LeaseExpiresAt,
+		"heartbeat_ttl_ms":                      budget.HeartbeatTTLMS,
+		"heartbeat_at":                          budget.HeartbeatAt,
 		"attempt":                               budget.Attempt,
 		"attempt_start_turn":                    budget.AttemptStartTurn,
 		"used_turns":                            budget.UsedTurns,
 		"used_active_runtime_ms":                budget.UsedActiveRuntimeMS,
+		"used_tokens":                           budget.UsedTokens,
+		"used_requests":                         budget.UsedRequests,
 		"total_used_turns":                      budget.TotalUsedTurns,
 		"total_active_runtime_ms":               budget.TotalActiveRuntimeMS,
+		"total_used_tokens":                     budget.TotalUsedTokens,
+		"total_used_requests":                   budget.TotalUsedRequests,
 		"overrun_turns":                         budget.OverrunTurns,
 		"overrun_active_runtime_ms":             budget.OverrunActiveRuntimeMS,
+		"overrun_tokens":                        budget.OverrunTokens,
+		"overrun_requests":                      budget.OverrunRequests,
 		"active_runtime_checkpoint_interval_ms": budget.ActiveRuntimeCheckpointIntervalMS,
 		"active_runtime_checkpoint_at":          budget.ActiveRuntimeCheckpointAt,
 		"active_runtime_lease_open":             budget.ActiveRuntimeLeaseOpen,
@@ -537,6 +907,12 @@ func effectiveBudgetEventData(budget *session.EffectiveBudget) map[string]any {
 	}
 	if budget.RemainingActiveRuntime != nil {
 		data["remaining_active_runtime_ms"] = *budget.RemainingActiveRuntime
+	}
+	if budget.RemainingTokens != nil {
+		data["remaining_tokens"] = *budget.RemainingTokens
+	}
+	if budget.RemainingRequests != nil {
+		data["remaining_requests"] = *budget.RemainingRequests
 	}
 	return data
 }

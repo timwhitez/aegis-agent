@@ -1217,9 +1217,272 @@ func (s *Store) SnapshotParentCoordination(sessionID string) (ParentCoordination
 		}
 		return snapshot, err
 	}
+	if coordination.ChildSubBudgetLedger != nil {
+		coordination.ChildSubBudgetLedger = append([]ChildSubBudgetLedgerEntry(nil), coordination.ChildSubBudgetLedger...)
+	}
 	snapshot.Coordination = coordination
 	snapshot.HasCoordination = true
 	return snapshot, nil
+}
+
+func ChildSubBudgetKey(queueJobID, childSessionID string) string {
+	if jid := strings.TrimSpace(queueJobID); jid != "" {
+		return "job:" + jid
+	}
+	if cid := strings.TrimSpace(childSessionID); cid != "" {
+		return "child:" + cid
+	}
+	return ""
+}
+
+func RecordChildSubBudgetReservation(coordination *ParentCoordination, key string, maxTokens int64, maxRequests int) {
+	if coordination == nil || (maxTokens <= 0 && maxRequests <= 0) {
+		return
+	}
+	if maxTokens > 0 {
+		coordination.AllocatedChildTokens += maxTokens
+	}
+	if maxRequests > 0 {
+		coordination.AllocatedChildRequests += maxRequests
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	for i := range coordination.ChildSubBudgetLedger {
+		if coordination.ChildSubBudgetLedger[i].Key == key {
+			coordination.ChildSubBudgetLedger[i].ReservedTokens += maxTokens
+			coordination.ChildSubBudgetLedger[i].ReservedRequests += maxRequests
+			coordination.ChildSubBudgetLedger[i].Settled = false
+			return
+		}
+	}
+	coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger, ChildSubBudgetLedgerEntry{
+		Key:              key,
+		ReservedTokens:   maxTokens,
+		ReservedRequests: maxRequests,
+	})
+}
+
+func RollbackChildSubBudgetReservation(coordination *ParentCoordination, key string) {
+	if coordination == nil {
+		return
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	for i := range coordination.ChildSubBudgetLedger {
+		entry := coordination.ChildSubBudgetLedger[i]
+		if entry.Key != key {
+			continue
+		}
+		if entry.ReservedTokens > 0 {
+			coordination.AllocatedChildTokens -= entry.ReservedTokens
+			if coordination.AllocatedChildTokens < 0 {
+				coordination.AllocatedChildTokens = 0
+			}
+		}
+		if entry.ReservedRequests > 0 {
+			coordination.AllocatedChildRequests -= entry.ReservedRequests
+			if coordination.AllocatedChildRequests < 0 {
+				coordination.AllocatedChildRequests = 0
+			}
+		}
+		coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger[:i], coordination.ChildSubBudgetLedger[i+1:]...)
+		return
+	}
+}
+
+// SettleParentChildSubBudget idempotently reconciles a delegated child's spent
+// tokens/requests and reserved sub-budget allocation into ParentCoordination
+// and the parent session's EffectiveBudget. When releaseAllocated is false
+// (non-terminal pause or human wait), unspent allocation stays reserved; when
+// releaseAllocated is true (terminal completion/failure/cancellation/crash),
+// remaining unspent allocation is released and the per-child entry is marked
+// settled so duplicate terminal settlements are safe no-ops.
+func (s *Store) SettleParentChildSubBudget(parentSessionID, queueJobID, childSessionID string, childBudget *EffectiveBudget, releaseAllocated bool) error {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	if s == nil || parentSessionID == "" {
+		return nil
+	}
+	key := ChildSubBudgetKey(queueJobID, childSessionID)
+	altKey := ""
+	if strings.TrimSpace(queueJobID) != "" && strings.TrimSpace(childSessionID) != "" {
+		altKey = "child:" + strings.TrimSpace(childSessionID)
+	}
+	hasBudgetValues := childBudget != nil && (childBudget.MaxTokens > 0 || childBudget.MaxRequests > 0 || childBudget.UsedTokens > 0 || childBudget.TotalUsedTokens > 0 || childBudget.UsedRequests > 0 || childBudget.TotalUsedRequests > 0)
+	if !hasBudgetValues {
+		if key == "" {
+			return nil
+		}
+		existing, loadErr := s.LoadParentCoordination(parentSessionID)
+		if loadErr != nil {
+			return nil
+		}
+		found := false
+		for _, item := range existing.ChildSubBudgetLedger {
+			if (item.Key == key || (altKey != "" && item.Key == altKey)) && !item.Settled {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+
+	var totalTokens int64
+	var maxTokens int64
+	var totalReqs int
+	var maxReqs int
+	if childBudget != nil {
+		maxTokens = childBudget.MaxTokens
+		totalTokens = childBudget.TotalUsedTokens
+		if childBudget.UsedTokens > totalTokens {
+			totalTokens = childBudget.UsedTokens
+		}
+		if maxTokens > 0 && totalTokens > maxTokens {
+			totalTokens = maxTokens
+		}
+		maxReqs = childBudget.MaxRequests
+		totalReqs = childBudget.TotalUsedRequests
+		if childBudget.UsedRequests > totalReqs {
+			totalReqs = childBudget.UsedRequests
+		}
+		if maxReqs > 0 && totalReqs > maxReqs {
+			totalReqs = maxReqs
+		}
+	}
+
+	var deltaTokens int64
+	var deltaReqs int
+	_, _, err := s.MutateParentCoordination(parentSessionID, func(coordination *ParentCoordination) error {
+		deltaTokens = 0
+		deltaReqs = 0
+		if coordination.ParentSessionID == "" {
+			coordination.SchemaVersion = 1
+			coordination.ParentSessionID = parentSessionID
+			coordination.WaitMode = "wait-all"
+			coordination.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		if key == "" {
+			if releaseAllocated {
+				if maxTokens > 0 {
+					coordination.AllocatedChildTokens -= maxTokens
+					if coordination.AllocatedChildTokens < 0 {
+						coordination.AllocatedChildTokens = 0
+					}
+				}
+				if maxReqs > 0 {
+					coordination.AllocatedChildRequests -= maxReqs
+					if coordination.AllocatedChildRequests < 0 {
+						coordination.AllocatedChildRequests = 0
+					}
+				}
+			}
+			deltaTokens = totalTokens
+			deltaReqs = totalReqs
+			coordination.ConsumedChildTokens += deltaTokens
+			coordination.ConsumedChildRequests += deltaReqs
+			return nil
+		}
+
+		idx := -1
+		for i := range coordination.ChildSubBudgetLedger {
+			k := coordination.ChildSubBudgetLedger[i].Key
+			if k == key || (altKey != "" && k == altKey) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			initResTokens := maxTokens
+			if initResTokens > coordination.AllocatedChildTokens {
+				initResTokens = coordination.AllocatedChildTokens
+			}
+			if initResTokens < 0 {
+				initResTokens = 0
+			}
+			initResReqs := maxReqs
+			if initResReqs > coordination.AllocatedChildRequests {
+				initResReqs = coordination.AllocatedChildRequests
+			}
+			if initResReqs < 0 {
+				initResReqs = 0
+			}
+			coordination.ChildSubBudgetLedger = append(coordination.ChildSubBudgetLedger, ChildSubBudgetLedgerEntry{
+				Key:              key,
+				ReservedTokens:   initResTokens,
+				ReservedRequests: initResReqs,
+			})
+			idx = len(coordination.ChildSubBudgetLedger) - 1
+		}
+
+		entry := &coordination.ChildSubBudgetLedger[idx]
+		if entry.Settled {
+			return nil
+		}
+		if totalTokens > entry.ConsumedTokens {
+			deltaTokens = totalTokens - entry.ConsumedTokens
+		}
+		if totalReqs > entry.ConsumedRequests {
+			deltaReqs = totalReqs - entry.ConsumedRequests
+		}
+
+		fromReserveTokens := deltaTokens
+		if fromReserveTokens > entry.ReservedTokens {
+			fromReserveTokens = entry.ReservedTokens
+		}
+		if fromReserveTokens > 0 {
+			entry.ReservedTokens -= fromReserveTokens
+			coordination.AllocatedChildTokens -= fromReserveTokens
+		}
+		if releaseAllocated && entry.ReservedTokens > 0 {
+			coordination.AllocatedChildTokens -= entry.ReservedTokens
+			entry.ReservedTokens = 0
+		}
+		if coordination.AllocatedChildTokens < 0 {
+			coordination.AllocatedChildTokens = 0
+		}
+		entry.ConsumedTokens += deltaTokens
+		coordination.ConsumedChildTokens += deltaTokens
+
+		fromReserveReqs := deltaReqs
+		if fromReserveReqs > entry.ReservedRequests {
+			fromReserveReqs = entry.ReservedRequests
+		}
+		if fromReserveReqs > 0 {
+			entry.ReservedRequests -= fromReserveReqs
+			coordination.AllocatedChildRequests -= fromReserveReqs
+		}
+		if releaseAllocated && entry.ReservedRequests > 0 {
+			coordination.AllocatedChildRequests -= entry.ReservedRequests
+			entry.ReservedRequests = 0
+		}
+		if coordination.AllocatedChildRequests < 0 {
+			coordination.AllocatedChildRequests = 0
+		}
+		entry.ConsumedRequests += deltaReqs
+		coordination.ConsumedChildRequests += deltaReqs
+
+		if releaseAllocated {
+			entry.Settled = true
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if deltaTokens > 0 || deltaReqs > 0 {
+		if parentMeta, loadErr := s.LoadMetadata(parentSessionID); loadErr == nil && parentMeta.EffectiveBudget != nil {
+			pb := CloneEffectiveBudget(parentMeta.EffectiveBudget)
+			AddEffectiveBudgetUsage(pb, deltaTokens, deltaReqs, 0, time.Now().UTC())
+			parentMeta.EffectiveBudget = pb
+			_ = s.SaveMetadata(parentMeta.ID, parentMeta)
+		}
+	}
+	return nil
 }
 
 func (s *Store) RestoreParentCoordination(sessionID string, snapshot ParentCoordinationSnapshot) error {
@@ -1763,9 +2026,10 @@ func (s *Store) EnsureBackgroundNotification(sessionID string, notification Back
 		if err := validateBackgroundNotifications(existing); err != nil {
 			return fmt.Errorf("validate background.jsonl: %w", err)
 		}
-		if strings.TrimSpace(notification.QueueJobID) != "" {
+		mergeKey := backgroundNotificationMergeKey(notification)
+		if mergeKey != "" && !strings.HasPrefix(mergeKey, "id:") {
 			for index, item := range existing {
-				if item.QueueJobID == notification.QueueJobID {
+				if backgroundNotificationMergeKey(item) == mergeKey {
 					existing[index] = mergeBackgroundNotification(item, notification)
 					if err := validateBackgroundNotifications(existing); err != nil {
 						return fmt.Errorf("validate background.jsonl: %w", err)
@@ -2166,6 +2430,11 @@ func (s *Store) populateSessionSummarySnapshots(items []SessionSummary) ([]Sessi
 		}
 		if err := s.populatePlanModeSummary(&items[i]); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(items[i].ParentSessionID) != "" {
+			if report, err := s.LoadTaskReportOptional(items[i].ID); err == nil && report != nil {
+				items[i].TaskReport = report
+			}
 		}
 	}
 	return items, nil
@@ -3551,6 +3820,7 @@ func (s *Store) removeDeletedJobFromParentCoordinationLocked(job QueueJob) error
 			return fmt.Errorf("validate parent-coordination.json: %w", err)
 		}
 		coordination.UnresolvedQueueJobs = removeStringValue(coordination.UnresolvedQueueJobs, jobID)
+		coordination.WaitingApprovalQueueJobs = removeStringValue(coordination.WaitingApprovalQueueJobs, jobID)
 		coordination.CompletedQueueJobs = removeStringValue(coordination.CompletedQueueJobs, jobID)
 		coordination.FailedQueueJobs = removeStringValue(coordination.FailedQueueJobs, jobID)
 		coordination.CancelledQueueJobs = removeStringValue(coordination.CancelledQueueJobs, jobID)
@@ -3686,6 +3956,7 @@ func (s *Store) claimNextQueuedJobLocked(maxActiveChildren int) (QueueJob, bool,
 
 func (s *Store) activeRunningQueueJobsByRootLocked() (map[string]int, error) {
 	counts := map[string]int{}
+	now := time.Now().UTC()
 	dir := s.queueStatusDir(QueueStatusRunning)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -3707,6 +3978,14 @@ func (s *Store) activeRunningQueueJobsByRootLocked() (map[string]int, error) {
 		}
 		if job.Status != QueueStatusRunning {
 			continue
+		}
+		if linkedID := strings.TrimSpace(job.SessionID); linkedID != "" {
+			if state, stateErr := s.LoadState(linkedID); stateErr == nil && IsHumanWaitState(state) && !queueResumeClaimIsPendingChildStart(job, state, now) {
+				// A child parked awaiting human approval or user input has yielded
+				// its active execution slot even if a crash occurred before the
+				// worker moved running/<job>.json into blocked/.
+				continue
+			}
 		}
 		rootID := strings.TrimSpace(job.RootSessionID)
 		if rootID == "" {
@@ -3948,11 +4227,31 @@ func NewSteerRequestWithSource(source, text string, interrupt bool) SteerRequest
 	}
 }
 
+func backgroundStatusCategoryForQueueJob(job QueueJob) string {
+	switch job.Status {
+	case QueueStatusCompleted:
+		return TaskReportStatusCompleted
+	case QueueStatusFailed, QueueStatusCancelled:
+		return TaskReportStatusFailed
+	case QueueStatusBlocked:
+		if job.StopReason == QueueStopReasonHumanWait || (job.TaskReport != nil && (job.TaskReport.Status == TaskReportStatusWaitingApproval || job.TaskReport.Status == TaskReportStatusWaitingInput)) {
+			return TaskReportStatusWaitingApproval
+		}
+		return TaskReportStatusBlocked
+	default:
+		return job.Status
+	}
+}
+
 func NewBackgroundNotification(job QueueJob) BackgroundNotification {
+	finalText := job.FinalText
+	if job.TaskReport != nil && strings.TrimSpace(job.TaskReport.FinalReply) != "" {
+		finalText = job.TaskReport.FinalReply
+	}
 	notification := BackgroundNotification{
 		ID:               newRecordID("bg"),
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
-		Source:           "queue",
+		Source:           BackgroundSourceQueue,
 		QueueJobID:       job.ID,
 		SessionID:        job.SessionID,
 		AgentName:        job.AgentName,
@@ -3967,17 +4266,71 @@ func NewBackgroundNotification(job QueueJob) BackgroundNotification {
 		RequestedWorkdir: job.RequestedWorkdir,
 		EffectiveWorkdir: job.EffectiveWorkdir,
 		VisiblePaths:     append([]string(nil), job.VisiblePaths...),
-		FinalText:        job.FinalText,
+		FinalText:        finalText,
 		StopReason:       job.StopReason,
 		LastError:        job.LastError,
 		ResumeParent:     job.ResumeParent,
 		DeliveryStatus:   BackgroundNotificationPending,
+		StatusCategory:   backgroundStatusCategoryForQueueJob(job),
+		TaskReport:       CloneTaskReport(job.TaskReport),
 		EffectiveBudget:  CloneEffectiveBudget(job.EffectiveBudget),
 	}
 	if job.Status == QueueStatusBlocked && job.EffectiveBudget != nil && job.EffectiveBudget.Status == BudgetStatusExhausted {
 		notification.AvailableActions = []string{"extend_resume", "cancel_settle", "inspect"}
 	}
 	return notification
+}
+
+func NewChildSessionNotification(meta SessionMetadata, state State, report *TaskReport, visiblePaths []string) BackgroundNotification {
+	status := QueueStatusBlocked
+	statusCategory := TaskReportStatusBlocked
+	stopReason := ""
+	switch state.Status {
+	case StatusCompleted:
+		status = QueueStatusCompleted
+		statusCategory = TaskReportStatusCompleted
+	case StatusFailed:
+		status = QueueStatusFailed
+		statusCategory = TaskReportStatusFailed
+	case StatusCancelled:
+		status = QueueStatusCancelled
+		statusCategory = TaskReportStatusFailed
+		stopReason = QueueStopReasonAgentStop
+	default:
+		if IsHumanWaitState(state) {
+			statusCategory = TaskReportStatusWaitingApproval
+			stopReason = QueueStopReasonHumanWait
+		}
+	}
+	finalText := state.LastAssistantExcerpt
+	if report != nil && strings.TrimSpace(report.FinalReply) != "" {
+		finalText = report.FinalReply
+	}
+	return BackgroundNotification{
+		ID:               newRecordID("bg"),
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		Source:           BackgroundSourceChildSession,
+		QueueJobID:       meta.QueueJobID,
+		SessionID:        meta.ID,
+		AgentName:        meta.AgentName,
+		AgentRole:        meta.AgentRole,
+		ToolProfile:      meta.ToolProfile,
+		Provider:         meta.Provider,
+		Model:            meta.Model,
+		ProviderOptions:  meta.ProviderOptions,
+		Status:           status,
+		SessionStatus:    state.Status,
+		RequestedWorkdir: firstNonEmpty(meta.RequestedWorkdir, meta.Workdir),
+		EffectiveWorkdir: meta.Workdir,
+		VisiblePaths:     append([]string(nil), visiblePaths...),
+		FinalText:        finalText,
+		StopReason:       stopReason,
+		LastError:        state.LastError,
+		DeliveryStatus:   BackgroundNotificationPending,
+		StatusCategory:   statusCategory,
+		TaskReport:       CloneTaskReport(report),
+		EffectiveBudget:  CloneEffectiveBudget(meta.EffectiveBudget),
+	}
 }
 
 // NewCoordinationDeadlockNotification builds a pending background notification
@@ -4577,6 +4930,16 @@ func (s *Store) reconcileQueueJobSessionOnce(job QueueJob) (QueueJob, bool, erro
 	failedWithQueueError := job.Status == QueueStatusFailed && strings.TrimSpace(job.LastError) != ""
 	queueError := job.LastError
 	changed := syncRunningQueueJobSession(&job, meta, state)
+	if report, reportErr := s.LoadTaskReportOptional(meta.ID); reportErr == nil && report != nil {
+		if !reflect.DeepEqual(job.TaskReport, report) {
+			job.TaskReport = CloneTaskReport(report)
+			changed = true
+		}
+		if strings.TrimSpace(report.FinalReply) != "" && job.FinalText != report.FinalReply {
+			job.FinalText = report.FinalReply
+			changed = true
+		}
+	}
 	if failedWithQueueError {
 		if job.Status != QueueStatusFailed {
 			job.Status = QueueStatusFailed
@@ -4633,7 +4996,20 @@ func (s *Store) reconcileQueueJobSessionOnce(job QueueJob) (QueueJob, bool, erro
 			job.Status = QueueStatusBlocked
 			changed = true
 		}
-		if state.Status == StatusPaused && state.PauseReason == "manual_stop" && job.StopReason != QueueStopReasonParentStop {
+		if IsHumanWaitState(state) {
+			if job.StopReason != QueueStopReasonHumanWait {
+				job.StopReason = QueueStopReasonHumanWait
+				changed = true
+			}
+			if job.ClaimedBy != "" || job.ClaimedAt != "" || job.HeartbeatAt != "" || job.WorkerPID != 0 || job.ProcessStartID != "" {
+				job.ClaimedBy = ""
+				job.ClaimedAt = ""
+				job.HeartbeatAt = ""
+				job.WorkerPID = 0
+				job.ProcessStartID = ""
+				changed = true
+			}
+		} else if state.Status == StatusPaused && state.PauseReason == "manual_stop" && job.StopReason != QueueStopReasonParentStop {
 			job.StopReason = QueueStopReasonParentStop
 			changed = true
 		}
@@ -4767,6 +5143,7 @@ func (s *Store) reconcileParentQueueJobStatus(job QueueJob) error {
 			return nil
 		}
 		coordination.UnresolvedQueueJobs = removeStringValue(coordination.UnresolvedQueueJobs, job.ID)
+		coordination.WaitingApprovalQueueJobs = removeStringValue(coordination.WaitingApprovalQueueJobs, job.ID)
 		coordination.CompletedQueueJobs = removeStringValue(coordination.CompletedQueueJobs, job.ID)
 		coordination.FailedQueueJobs = removeStringValue(coordination.FailedQueueJobs, job.ID)
 		coordination.CancelledQueueJobs = removeStringValue(coordination.CancelledQueueJobs, job.ID)
@@ -4779,6 +5156,9 @@ func (s *Store) reconcileParentQueueJobStatus(job QueueJob) error {
 			coordination.FailedQueueJobs = appendUniqueString(coordination.FailedQueueJobs, job.ID)
 		default:
 			coordination.UnresolvedQueueJobs = appendUniqueString(coordination.UnresolvedQueueJobs, job.ID)
+			if job.Status == QueueStatusBlocked && job.StopReason == QueueStopReasonHumanWait {
+				coordination.WaitingApprovalQueueJobs = appendUniqueString(coordination.WaitingApprovalQueueJobs, job.ID)
+			}
 		}
 		coordination.Parked = shouldParkParentCoordination(*coordination)
 		return nil
@@ -4842,7 +5222,8 @@ func syncRunningQueueJobSession(job *QueueJob, meta SessionMetadata, state State
 		job.SessionStatus = state.Status
 		changed = true
 	}
-	if job.FinalText != state.LastAssistantExcerpt {
+	preserveReportReply := job.TaskReport != nil && strings.TrimSpace(job.TaskReport.FinalReply) != "" && job.FinalText == job.TaskReport.FinalReply
+	if !preserveReportReply && job.FinalText != state.LastAssistantExcerpt {
 		job.FinalText = state.LastAssistantExcerpt
 		changed = true
 	}
@@ -5222,6 +5603,7 @@ func (s *Store) ensureTerminalQueueJobParentState(job QueueJob) error {
 			}
 			return err
 		}
+		s.settleTerminalQueueJobSubBudgetBestEffort(job)
 		return nil
 	}
 	eventType := "queue.job.completed"
@@ -5237,7 +5619,18 @@ func (s *Store) ensureTerminalQueueJobParentState(job QueueJob) error {
 		}
 		return err
 	}
+	s.settleTerminalQueueJobSubBudgetBestEffort(job)
 	return nil
+}
+
+func (s *Store) settleTerminalQueueJobSubBudgetBestEffort(job QueueJob) {
+	budget := job.EffectiveBudget
+	if strings.TrimSpace(job.SessionID) != "" {
+		if childMeta, err := s.LoadMetadata(job.SessionID); err == nil && childMeta.EffectiveBudget != nil {
+			budget = childMeta.EffectiveBudget
+		}
+	}
+	_ = s.SettleParentChildSubBudget(job.ParentSessionID, job.ID, job.SessionID, budget, true)
 }
 
 func (s *Store) ensureQueueLifecycleEvent(job QueueJob, eventType string) error {
@@ -6061,14 +6454,18 @@ func validateSteerRequest(request SteerRequest) error {
 
 func validateBackgroundNotifications(notifications []BackgroundNotification) error {
 	seenQueueJobs := map[string]struct{}{}
+	seenChildSessions := map[string]struct{}{}
 	for i, notification := range notifications {
 		if err := validateBackgroundNotification(notification); err != nil {
 			return fmt.Errorf("background notification %d: %w", i+1, err)
 		}
-		// Job-less notifications (e.g. coordination-deadlock liveness signals) are
-		// not deduplicated by queue_job_id; they are bounded by their own injection
-		// guard instead.
 		if strings.TrimSpace(notification.QueueJobID) == "" {
+			if notification.Source == BackgroundSourceChildSession && strings.TrimSpace(notification.SessionID) != "" {
+				if _, exists := seenChildSessions[notification.SessionID]; exists {
+					return fmt.Errorf("duplicate background notification child session_id: %s", notification.SessionID)
+				}
+				seenChildSessions[notification.SessionID] = struct{}{}
+			}
 			continue
 		}
 		if _, exists := seenQueueJobs[notification.QueueJobID]; exists {
@@ -6090,7 +6487,7 @@ func validateBackgroundNotification(notification BackgroundNotification) error {
 		return fmt.Errorf("background notification created_at must be RFC3339Nano: %w", err)
 	}
 	switch notification.Source {
-	case BackgroundSourceQueue:
+	case BackgroundSourceQueue, BackgroundSourceChildSession:
 	case BackgroundSourceCoordinationDeadlock:
 		// Coordination-deadlock notifications are runtime liveness signals, not
 		// queue job results: they carry no queue_job_id and a sentinel status.
@@ -6115,11 +6512,19 @@ func validateBackgroundNotification(notification BackgroundNotification) error {
 		}
 		return fmt.Errorf("invalid background notification source %q", notification.Source)
 	}
-	if strings.TrimSpace(notification.QueueJobID) == "" {
-		return errors.New("background notification queue_job_id is required")
-	}
-	if err := validateStoreID("queue job", notification.QueueJobID); err != nil {
-		return err
+	if notification.Source == BackgroundSourceQueue {
+		if strings.TrimSpace(notification.QueueJobID) == "" {
+			return errors.New("background notification queue_job_id is required")
+		}
+		if err := validateStoreID("queue job", notification.QueueJobID); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(notification.QueueJobID) != "" {
+		if err := validateStoreID("queue job", notification.QueueJobID); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(notification.SessionID) == "" {
+		return errors.New("child_session background notification session_id is required")
 	}
 	if strings.TrimSpace(notification.SessionID) != "" {
 		if err := validateStoreID("background notification session", notification.SessionID); err != nil {
@@ -6163,10 +6568,13 @@ func validateBackgroundNotification(notification BackgroundNotification) error {
 	}
 	if strings.TrimSpace(notification.StopReason) != "" {
 		switch notification.StopReason {
-		case QueueStopReasonParentStop, QueueStopReasonAgentStop, QueueStopReasonCancelled:
+		case QueueStopReasonParentStop, QueueStopReasonAgentStop, QueueStopReasonCancelled, QueueStopReasonHumanWait, QueueStopReasonSubBudget:
 		default:
 			return fmt.Errorf("invalid background notification stop_reason %q", notification.StopReason)
 		}
+	}
+	if err := ValidateTaskReport(notification.TaskReport); err != nil {
+		return fmt.Errorf("validate background notification task_report: %w", err)
 	}
 	switch notification.DeliveryStatus {
 	case BackgroundNotificationPending, BackgroundNotificationAccepted:
@@ -6321,10 +6729,13 @@ func validateQueueJob(job QueueJob) error {
 	}
 	if strings.TrimSpace(job.StopReason) != "" {
 		switch job.StopReason {
-		case QueueStopReasonParentStop, QueueStopReasonAgentStop, QueueStopReasonCancelled:
+		case QueueStopReasonParentStop, QueueStopReasonAgentStop, QueueStopReasonCancelled, QueueStopReasonHumanWait, QueueStopReasonSubBudget:
 		default:
 			return fmt.Errorf("invalid queue job stop_reason %q", job.StopReason)
 		}
+	}
+	if err := ValidateTaskReport(job.TaskReport); err != nil {
+		return fmt.Errorf("validate queue job task_report: %w", err)
 	}
 	if strings.TrimSpace(job.IsolationMode) != "" {
 		switch job.IsolationMode {
@@ -6503,6 +6914,35 @@ func validateParentCoordination(sessionID string, coordination ParentCoordinatio
 	}
 	if err := validateParentCoordinationIDList("queue job", "cancelled_queue_jobs", coordination.CancelledQueueJobs, seenQueueJobs); err != nil {
 		return err
+	}
+	seenWaitingChildren := map[string]string{}
+	if err := validateParentCoordinationIDList("child session", "waiting_approval_child_sessions", coordination.WaitingApprovalChildSessions, seenWaitingChildren); err != nil {
+		return err
+	}
+	seenWaitingJobs := map[string]string{}
+	if err := validateParentCoordinationIDList("queue job", "waiting_approval_queue_jobs", coordination.WaitingApprovalQueueJobs, seenWaitingJobs); err != nil {
+		return err
+	}
+	if coordination.DeliveryWatermarkSeq < 0 || coordination.NextReportSeq < 0 || coordination.AllocatedChildTokens < 0 || coordination.ConsumedChildTokens < 0 || coordination.AllocatedChildRequests < 0 || coordination.ConsumedChildRequests < 0 {
+		return errors.New("parent coordination watermark and sub-budget counters must be non-negative")
+	}
+	seenLedgerKeys := make(map[string]struct{}, len(coordination.ChildSubBudgetLedger))
+	for _, entry := range coordination.ChildSubBudgetLedger {
+		if strings.TrimSpace(entry.Key) == "" {
+			return errors.New("parent coordination child_sub_budget_ledger key is required")
+		}
+		if entry.ReservedTokens < 0 || entry.ConsumedTokens < 0 || entry.ReservedRequests < 0 || entry.ConsumedRequests < 0 {
+			return errors.New("parent coordination child_sub_budget_ledger counters must be non-negative")
+		}
+		if _, dup := seenLedgerKeys[entry.Key]; dup {
+			return fmt.Errorf("duplicate parent coordination child_sub_budget_ledger key %q", entry.Key)
+		}
+		seenLedgerKeys[entry.Key] = struct{}{}
+	}
+	if strings.TrimSpace(coordination.LastDeliveredAt) != "" {
+		if _, err := time.Parse(time.RFC3339Nano, coordination.LastDeliveredAt); err != nil {
+			return fmt.Errorf("parent coordination last_delivered_at must be RFC3339Nano: %w", err)
+		}
 	}
 	return nil
 }
@@ -7272,6 +7712,8 @@ func backgroundNotificationFactsEqual(a, b BackgroundNotification) bool {
 		a.StopReason == b.StopReason &&
 		a.LastError == b.LastError &&
 		a.ResumeParent == b.ResumeParent &&
+		a.StatusCategory == b.StatusCategory &&
+		reflect.DeepEqual(a.TaskReport, b.TaskReport) &&
 		reflect.DeepEqual(a.EffectiveBudget, b.EffectiveBudget) &&
 		equalStringSlices(a.AvailableActions, b.AvailableActions)
 }
@@ -7354,6 +7796,18 @@ func mergeBackgroundNotification(existing, next BackgroundNotification) Backgrou
 		merged.LastError = ""
 	}
 	merged.ResumeParent = next.ResumeParent
+	if next.ReportSeq > 0 {
+		merged.ReportSeq = next.ReportSeq
+	}
+	if strings.TrimSpace(next.WatermarkKey) != "" {
+		merged.WatermarkKey = next.WatermarkKey
+	}
+	if strings.TrimSpace(next.StatusCategory) != "" {
+		merged.StatusCategory = next.StatusCategory
+	}
+	if next.TaskReport != nil {
+		merged.TaskReport = CloneTaskReport(next.TaskReport)
+	}
 	merged.EffectiveBudget = CloneEffectiveBudget(next.EffectiveBudget)
 	merged.AvailableActions = append([]string(nil), next.AvailableActions...)
 	if strings.TrimSpace(next.DeliveryStatus) != "" {
@@ -7430,6 +7884,12 @@ func backgroundNotificationFactsChanged(existing, next BackgroundNotification) b
 	if existing.ResumeParent != next.ResumeParent {
 		return true
 	}
+	if strings.TrimSpace(next.StatusCategory) != "" && existing.StatusCategory != next.StatusCategory {
+		return true
+	}
+	if next.TaskReport != nil && !reflect.DeepEqual(existing.TaskReport, next.TaskReport) {
+		return true
+	}
 	if !reflect.DeepEqual(existing.EffectiveBudget, next.EffectiveBudget) {
 		return true
 	}
@@ -7442,6 +7902,9 @@ func backgroundNotificationFactsChanged(existing, next BackgroundNotification) b
 func backgroundNotificationMergeKey(notification BackgroundNotification) string {
 	if strings.TrimSpace(notification.QueueJobID) != "" {
 		return "queue:" + notification.QueueJobID
+	}
+	if notification.Source == BackgroundSourceChildSession && strings.TrimSpace(notification.SessionID) != "" {
+		return "child:" + notification.SessionID
 	}
 	if strings.TrimSpace(notification.ID) != "" {
 		return "id:" + notification.ID

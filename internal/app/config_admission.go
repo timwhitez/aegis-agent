@@ -11,6 +11,9 @@ import (
 // Use the actual load report, without checking a skipped workspace candidate.
 // Directly assembled configs (SDK/tests) have no report and are explicit inputs.
 func admitProviderConfig(cfg *config.Config, allowBuiltin bool) error {
+	if cfg != nil && allowBuiltin {
+		cfg.SetAllowBuiltinConfig(true)
+	}
 	report := cfg.LoadReport()
 	if !report.Complete || allowBuiltin {
 		return nil

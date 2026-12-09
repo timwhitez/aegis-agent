@@ -93,32 +93,37 @@ type PlanInputResponder interface {
 var ErrPlanInputCancelled = errors.New("plan mode input cancelled")
 
 type AgentSpawnRequest struct {
-	ParentSessionID string
-	Prompt          string `json:"prompt"`
-	AgentName       string `json:"agent_name,omitempty"`
-	AgentRole       string `json:"agent_role,omitempty"`
-	Provider        string `json:"provider,omitempty"`
-	Model           string `json:"model,omitempty"`
-	Workdir         string `json:"workdir,omitempty"`
-	SystemOverride  string `json:"system,omitempty"`
-	Mode            string `json:"mode,omitempty"`
-	Background      bool   `json:"background,omitempty"`
-	WaitMode        string `json:"wait_mode,omitempty"`
-	ResumeParent    bool   `json:"resume_parent,omitempty"`
-	IsolationMode   string `json:"isolation_mode,omitempty"`
-	IsolationRoot   string `json:"isolation_root,omitempty"`
+	ParentSessionID string                  `json:"-"`
+	Prompt          string                  `json:"prompt"`
+	AgentName       string                  `json:"agent_name,omitempty"`
+	AgentRole       string                  `json:"agent_role,omitempty"`
+	Provider        string                  `json:"provider,omitempty"`
+	Model           string                  `json:"model,omitempty"`
+	WorkerProfile   string                  `json:"worker_profile,omitempty"`
+	Workdir         string                  `json:"workdir,omitempty"`
+	SystemOverride  string                  `json:"system,omitempty"`
+	Mode            string                  `json:"mode,omitempty"`
+	Background      bool                    `json:"background,omitempty"`
+	WaitMode        string                  `json:"wait_mode,omitempty"`
+	ResumeParent    bool                    `json:"resume_parent,omitempty"`
+	IsolationMode   string                  `json:"isolation_mode,omitempty"`
+	IsolationRoot   string                  `json:"isolation_root,omitempty"`
+	SubBudget       *session.ChildSubBudget `json:"sub_budget,omitempty"`
+	PlanMode        *session.PlanModeDraft  `json:"plan_mode,omitempty"`
 }
 
 type AgentSpawnResult struct {
-	SessionID    string   `json:"session_id,omitempty"`
-	QueueJobID   string   `json:"queue_job_id,omitempty"`
-	Status       string   `json:"status,omitempty"`
-	FinalText    string   `json:"final_text,omitempty"`
-	LastError    string   `json:"last_error,omitempty"`
-	Workdir      string   `json:"workdir,omitempty"`
-	VisiblePaths []string `json:"visible_paths,omitempty"`
-	AgentRole    string   `json:"agent_role,omitempty"`
-	ToolProfile  string   `json:"tool_profile,omitempty"`
+	SessionID       string                   `json:"session_id,omitempty"`
+	QueueJobID      string                   `json:"queue_job_id,omitempty"`
+	Status          string                   `json:"status,omitempty"`
+	FinalText       string                   `json:"final_text,omitempty"`
+	LastError       string                   `json:"last_error,omitempty"`
+	Workdir         string                   `json:"workdir,omitempty"`
+	VisiblePaths    []string                 `json:"visible_paths,omitempty"`
+	AgentRole       string                   `json:"agent_role,omitempty"`
+	ToolProfile     string                   `json:"tool_profile,omitempty"`
+	TaskReport      *session.TaskReport      `json:"task_report,omitempty"`
+	EffectiveBudget *session.EffectiveBudget `json:"effective_budget,omitempty"`
 }
 
 type AgentStatusRequest struct {
@@ -176,6 +181,7 @@ type AgentStatusResult struct {
 	AgentName       string                   `json:"agent_name,omitempty"`
 	AgentRole       string                   `json:"agent_role,omitempty"`
 	ToolProfile     string                   `json:"tool_profile,omitempty"`
+	TaskReport      *session.TaskReport      `json:"task_report,omitempty"`
 	EffectiveBudget *session.EffectiveBudget `json:"effective_budget,omitempty"`
 }
 
@@ -3183,10 +3189,8 @@ func defRequestUserInput() Definition {
 			if metaErr != nil {
 				return errorResult("request_user_input", metaErr), nil
 			}
-			if strings.TrimSpace(meta.ParentSessionID) != "" {
-				return errorResult("request_user_input", errors.New("request_user_input is only available in the root session")), nil
-			}
-			if execCtx.PlanInputResponder == nil {
+			isChildSession := strings.TrimSpace(meta.ParentSessionID) != ""
+			if !isChildSession && execCtx.PlanInputResponder == nil {
 				return errorResult("request_user_input", errors.New("request_user_input requires an interactive responder (TTY or Web API); proceed with reasonable assumptions and call submit_plan or finish")), nil
 			}
 			request := session.PlanModeInputRequest{
@@ -3223,8 +3227,10 @@ func defRequestUserInput() Definition {
 					}
 					return errorResult("request_user_input", stateErr), nil
 				}
-				state.Status = session.StatusAwaitingInput
-				state.Phase = "plan_input"
+				if !isChildSession || execCtx.PlanInputResponder == nil {
+					state.Status = session.StatusAwaitingInput
+					state.Phase = "plan_input"
+				}
 				if err := execCtx.Store.SaveState(execCtx.SessionID, state); err != nil {
 					if rollbackErr := execCtx.Store.RestorePlanModeSnapshot(execCtx.SessionID, previousPendingPlanMode); rollbackErr != nil {
 						return errorResult("request_user_input", fmt.Errorf("restore plan mode after state save error %v: %w", err, rollbackErr)), nil
@@ -3245,6 +3251,22 @@ func defRequestUserInput() Definition {
 			})
 			if err != nil || preparedResult.Name != "" {
 				return preparedResult, err
+			}
+			if isChildSession && execCtx.PlanInputResponder == nil {
+				if currentState, stateErr := execCtx.Store.LoadState(execCtx.SessionID); stateErr == nil {
+					_, _, _ = execCtx.Store.YieldChildSlotForHumanWait(execCtx.SessionID, currentState)
+				}
+				return session.ToolResult{
+					Name:          "request_user_input",
+					LLMOutput:     "Plan Mode user input requested; child session parked awaiting human input and yielded its execution slot.",
+					DisplayOutput: "Plan Mode user input requested; child session parked awaiting human input.",
+					Metadata: map[string]any{
+						"planmode":           true,
+						"plan_input_pending": true,
+						"request_id":         request.RequestID,
+						"plan_mode_id":       planMode.PlanModeID,
+					},
+				}, nil
 			}
 			answers, err := execCtx.PlanInputResponder.RequestPlanInput(ctx, execCtx.SessionID, request)
 			if err != nil {
@@ -3306,6 +3328,14 @@ func defRequestUserInput() Definition {
 				}
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return session.ToolResult{}, err
+				}
+				if isChildSession {
+					if curState, sErr := execCtx.Store.LoadState(execCtx.SessionID); sErr == nil {
+						curState.Status = session.StatusAwaitingInput
+						curState.Phase = "plan_input"
+						_ = execCtx.Store.SaveState(execCtx.SessionID, curState)
+						_, _, _ = execCtx.Store.YieldChildSlotForHumanWait(execCtx.SessionID, curState)
+					}
 				}
 				return session.ToolResult{
 					Name:          "request_user_input",
@@ -4005,6 +4035,21 @@ func defAgentSpawn(control ControlPlane) Definition {
 				"isolation_root": map[string]any{
 					"type":        "string",
 					"description": "Optional base directory for copy/git isolation workspaces.",
+				},
+				"worker_profile": map[string]any{
+					"type":        "string",
+					"description": "Optional explicitly configured worker model profile from config (or provider/model id). Rejects unknown or unconfigured models.",
+				},
+				"sub_budget": map[string]any{
+					"type":        "object",
+					"description": "Optional per-child sub-budget caps constrained as a strict subset of remaining parent budget.",
+					"properties": map[string]any{
+						"max_tokens":       map[string]any{"type": "integer", "description": "Maximum total tokens for this child session."},
+						"max_requests":     map[string]any{"type": "integer", "description": "Maximum provider requests for this child session."},
+						"lease_ttl_sec":    map[string]any{"type": "integer", "description": "Maximum wall-clock lease TTL in seconds."},
+						"heartbeat_ttl_ms": map[string]any{"type": "integer", "description": "Optional lease heartbeat expiry window in milliseconds."},
+						"max_turns":        map[string]any{"type": "integer", "description": "Optional per-attempt turn cap."},
+					},
 				},
 			},
 			"required": []string{"prompt"},

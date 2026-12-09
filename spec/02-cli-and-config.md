@@ -113,7 +113,7 @@ hooks: {}
 - `command_timeout_sec`、`shell_env_allowlist`、`exec_policy.mode`、`shell.sandbox`：shell 执行边界；
 - `provider_auto_resume`、`steer`：provider retry/recovery 和 steering；
 - `compact`、`tool_output`、`ephemeral`：上下文、tool output 和 artifact 限额；
-- `multi_agent`、`isolation`、`queue`、`child_budget`：child/queue 扩展的并发、目录、lease 和预算；
+- `multi_agent`（含显式声明的 `worker_profiles`）、`isolation`、`queue`、`child_budget`（含 `max_tokens`、`max_requests`、`lease_ttl_sec`、`heartbeat_ttl_ms`）：child/queue 扩展的并发、worker 模型路由、目录、lease 和预算；
 - `hooks`、`degeneration`、`pre_completion`、`ralph_loop`：runtime 生命周期和质量辅助行为。
 
 默认值以 `internal/config/config.go` 为准。`config/config.example.yaml` 是可编辑样例，不能替代 Config 默认构造器。

@@ -327,18 +327,52 @@ export function parentCoordinationView(detail) {
   const list = (key) => maybeArray(c[key]).map(str).filter(Boolean);
   const unresolvedChildren = list('unresolved_child_sessions');
   const unresolvedJobs = list('unresolved_queue_jobs');
+  const waitingApprovalChildren = list('waiting_approval_child_sessions');
+  const waitingApprovalJobs = list('waiting_approval_queue_jobs');
   return {
     waitMode: str(c.wait_mode) || 'wait-all',
     waitState: c.parked ? 'parked' : unresolvedChildren.length || unresolvedJobs.length ? 'waiting' : 'ready',
     unresolvedChildren,
     unresolvedJobs,
+    waitingApprovalChildren,
+    waitingApprovalJobs,
+    deliveryWatermarkSeq: Number(c.delivery_watermark_seq || 0),
     counts: {
       unresolved: [unresolvedChildren.length, unresolvedJobs.length],
+      waitingApproval: [waitingApprovalChildren.length, waitingApprovalJobs.length],
       completed: [list('completed_child_sessions').length, list('completed_queue_jobs').length],
       failed: [list('failed_child_sessions').length, list('failed_queue_jobs').length],
       cancelled: [list('cancelled_child_sessions').length, list('cancelled_queue_jobs').length],
     },
     updatedAt: str(c.updated_at),
+  };
+}
+
+/** Structured child <task-report> handoff view from detail.task_report. */
+export function taskReportView(detail) {
+  const r = detail?.task_report;
+  if (!isObject(r) || !r.session_id) return null;
+  const checklist = maybeArray(r.criteria_checklist);
+  const done = checklist.filter((item) => ['completed', 'complete', 'done', 'met', 'passed'].includes(lower(item?.status))).length;
+  const blocker = isObject(r.blocker) ? {
+    code: str(r.blocker.code),
+    reason: str(r.blocker.reason),
+    resumeCondition: str(r.blocker.resume_condition),
+    abandonment: r.blocker.abandonment === true,
+  } : null;
+  return {
+    taskId: str(r.task_id),
+    sessionId: str(r.session_id),
+    status: str(r.status),
+    originalGoal: str(r.original_goal),
+    finalReply: str(r.final_reply),
+    replyTruncated: r.reply_truncated === true,
+    originalTokens: Number(r.original_reply_tokens || 0),
+    transcriptPointer: str(r.transcript_pointer),
+    touchedPaths: maybeArray(r.touched_workspace_paths).map(str).filter(Boolean),
+    criteriaTotal: checklist.length,
+    criteriaDone: done,
+    blocker,
   };
 }
 
@@ -368,9 +402,15 @@ export function budgetInspector(budget, pauseReason = '') {
   const usedTurns = Number(budget.used_turns || 0);
   const runtimeLimit = Number(budget.max_active_runtime_ms || 0);
   const usedRuntime = Number(budget.used_active_runtime_ms || 0);
+  const tokensLimit = Number(budget.max_tokens || 0);
+  const usedTokens = Number(budget.used_tokens || 0);
+  const requestsLimit = Number(budget.max_requests || 0);
+  const usedRequests = Number(budget.used_requests || 0);
   const remainingTurns = budget.remaining_turns === undefined || budget.remaining_turns === null ? Math.max(0, turnsLimit - usedTurns) : Number(budget.remaining_turns || 0);
   const remainingRuntime = budget.remaining_active_runtime_ms === undefined || budget.remaining_active_runtime_ms === null
     ? Math.max(0, runtimeLimit - usedRuntime) : Number(budget.remaining_active_runtime_ms || 0);
+  const remainingTokens = budget.remaining_tokens === undefined || budget.remaining_tokens === null ? Math.max(0, tokensLimit - usedTokens) : Number(budget.remaining_tokens || 0);
+  const remainingRequests = budget.remaining_requests === undefined || budget.remaining_requests === null ? Math.max(0, requestsLimit - usedRequests) : Number(budget.remaining_requests || 0);
   return {
     status: lower(budget.status) || 'active',
     disabled: lower(budget.status) === 'disabled',
@@ -379,8 +419,17 @@ export function budgetInspector(budget, pauseReason = '') {
     turnScope: str(budget.turn_scope),
     timeScope: str(budget.time_scope),
     turns: turnsLimit > 0 ? { limit: turnsLimit, used: usedTurns, remaining: remainingTurns, overrun: Number(budget.overrun_turns || 0) } : null,
+    tokens: tokensLimit > 0 ? { limit: tokensLimit, used: usedTokens, remaining: remainingTokens, overrun: Number(budget.overrun_tokens || 0) } : null,
+    requests: requestsLimit > 0 ? { limit: requestsLimit, used: usedRequests, remaining: remainingRequests, overrun: Number(budget.overrun_requests || 0) } : null,
     runtime: runtimeLimit > 0 ? { limit: runtimeLimit, used: usedRuntime, remaining: remainingRuntime, overrun: Number(budget.overrun_active_runtime_ms || 0) } : null,
-    totals: { turns: Number(budget.total_used_turns || 0), runtime: Number(budget.total_active_runtime_ms || 0) },
+    totals: {
+      turns: Number(budget.total_used_turns || 0),
+      runtime: Number(budget.total_active_runtime_ms || 0),
+      tokens: Number(budget.total_used_tokens || 0),
+      requests: Number(budget.total_used_requests || 0),
+    },
+    leaseExpiresAt: str(budget.lease_expires_at),
+    heartbeatAt: str(budget.heartbeat_at),
     deadline: str(budget.absolute_deadline_at),
     checkpointAt: str(budget.active_runtime_checkpoint_at),
     leaseOpen: budget.active_runtime_lease_open === true,
