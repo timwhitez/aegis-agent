@@ -360,16 +360,6 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 	return out, err
 }
 
-func parentCoordinationSnapshotHasResolvedChild(snapshot session.ParentCoordinationSnapshot, childSessionID string) bool {
-	if !snapshot.HasCoordination || strings.TrimSpace(childSessionID) == "" {
-		return false
-	}
-	coordination := snapshot.Coordination
-	return containsStringValue(coordination.CompletedChildSessions, childSessionID) ||
-		containsStringValue(coordination.FailedChildSessions, childSessionID) ||
-		containsStringValue(coordination.CancelledChildSessions, childSessionID)
-}
-
 func containsStringValue(items []string, target string) bool {
 	for _, item := range items {
 		if item == target {
