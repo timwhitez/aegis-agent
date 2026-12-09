@@ -103,6 +103,10 @@ child session 使用独立工作目录执行。当前支持：
 - `--background`
 - `--json`
 - `--timeout`
+- `--worker-profile`
+- `--max-tokens`
+- `--max-requests`
+- `--lease-ttl`
 - `--isolation`
 - `--isolation-root`
 
@@ -390,6 +394,13 @@ parent-child 关系必须落在文件事实中，不能只留在内存里。
 - aggregate 明确分开 `root_peak_estimated_input_tokens`、`child_peak_estimated_input_tokens`、root/child/total aggregate input 与 provider usage、root/child compaction 和 tool-call 数。`child_session_count` 只计唯一后代
 - 用 child id 查询返回同一 root tree，并在报告中保留 `requested_session_id`；这保证 CLI/Web 从 child inspector 进入时仍能看到 root 是否受保护和全树总消耗
 - 报告是只读观测面。runtime 不依据这些指标自动 spawn、强制 parent wait、停止 child 或调整 isolation/compaction policy
+
+### 9.5 有界 `<task-report>` 交接、每子会话子预算与离线注意力回放
+
+- **有界 `<task-report>` 上行交接契约**：每个 delegated child 在收敛或进入人工等待时向自身目录持久化 `task-report.json`（若未完成或超限终止，同时持久化 `blocker-receipt.json`），包含 `task_id`、规范状态、`original_goal`、`criteria_checklist`、`touched_workspace_paths`、结构化 `blocker` 回执以及 `final_reply`。当回复超过 `4,000` 估算 token（`16,000` UTF-8 字节）时，`final_reply` 截断为前/后各约 `800` token（`3,200` 字节）摘要并附带只读原始记录指针 `sessions/<child-session-id>/messages.jsonl`，绝不覆盖原始 `messages.jsonl`。
+- **每子会话子预算、心跳租约与显式 worker profile 路由**：`delegate` / `agent_spawn` / `queue submit` 支持 `sub_budget`（`max_tokens`、`max_requests`、`lease_ttl_sec`、`heartbeat_ttl_ms`、`max_turns`），父会话剩余预算有限时强制校验严格子集（`< remaining`）；子会话触发 token/request 子预算上限或 lease/heartbeat 超时后干净终止为 `failed`、落盘结构化放弃/阻塞回执，且父会话按子预算上限封顶扣减以保留剩余预算。`worker_profile` 仅绑定配置中显式声明的 `runtime.multi_agent.worker_profiles.<name>` 或已声明 `providers.<profile>`，未知或未声明的内置默认模型直接拒绝，不静默回退。
+- **非阻塞人工等待让出槽位与回合边界水位合并**：当 child 进入审批等待（如 Plan Mode `plan_approval`）或用户问题等待（`plan_input` / `model_wait`）时，落盘等待状态并立即释放 active child 并发槽位供 FIFO 队列继续执行；父会话执行中到达的后台完成事件缓存在磁盘并在下一回合边界按 `waiting_approval -> blocked -> failed -> completed -> running` 合并为单个有序状态块，由 `parent-coordination.json` 中的投递水位（`delivery_watermark_seq` / `delivered_report_keys`）保证崩溃重启后精确单次投递，中断轮次标记为 `interrupted_round` 失败且不静默重跑。
+- **离线 45 点注意力效率（`E = W/A`）回放分析器**：`internal/runtime/attention_replay.go` 基于本地持久化的会话目录确定性计算首读可见 token `O_vis`（含每任务 4 文件配额与跨提交 SHA-256 内容哈希去重）、后续人工输入 token `mu_i` 与会话返回切换次数 `n_sw`，并在 `nu_r in {200,300,500} tok/min x nu_w in {20,30,60} tok/min x r_bar in {0,5,15,30,60}s` 的 45 点网格上输出注意力分钟 `A`、吞吐 `E = W/A` 及成对稳健性比较。
 
 ## 10. 验收标准
 

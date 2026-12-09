@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +24,17 @@ type coordinationDeadlockInfo struct {
 	Deadlocked      bool
 	StalledJobs     []string
 	StalledChildren []string
+}
+
+type RunningChildSummary struct {
+	TaskID     string `json:"task_id"`
+	SessionID  string `json:"session_id,omitempty"`
+	QueueJobID string `json:"queue_job_id,omitempty"`
+	AgentName  string `json:"agent_name,omitempty"`
+	AgentRole  string `json:"agent_role,omitempty"`
+	Status     string `json:"status"`
+	Phase      string `json:"phase,omitempty"`
+	Model      string `json:"model,omitempty"`
 }
 
 func normalizeParentWaitMode(value string) string {
@@ -62,6 +75,7 @@ func addParentChildSession(store *session.Store, parentSessionID, childSessionID
 		coordination.CompletedChildSessions = removeString(coordination.CompletedChildSessions, childSessionID)
 		coordination.FailedChildSessions = removeString(coordination.FailedChildSessions, childSessionID)
 		coordination.CancelledChildSessions = removeString(coordination.CancelledChildSessions, childSessionID)
+		coordination.WaitingApprovalChildSessions = removeString(coordination.WaitingApprovalChildSessions, childSessionID)
 		coordination.UnresolvedChildSessions = appendUnique(coordination.UnresolvedChildSessions, childSessionID)
 		coordination.Parked = shouldParkParent(*coordination)
 		return nil
@@ -90,6 +104,7 @@ func addParentQueueJob(store *session.Store, parentSessionID, jobID, waitMode st
 		}
 		wasParked = coordination.Parked
 		coordination.WaitMode = mergeWaitMode(coordination.WaitMode, waitMode)
+		coordination.WaitingApprovalQueueJobs = removeString(coordination.WaitingApprovalQueueJobs, jobID)
 		coordination.UnresolvedQueueJobs = appendUnique(coordination.UnresolvedQueueJobs, jobID)
 		coordination.Parked = shouldParkParent(*coordination)
 		return nil
@@ -121,6 +136,7 @@ func resolveParentChildSession(store *session.Store, parentSessionID, childSessi
 		}
 		wasParked = coordination.Parked
 		coordination.UnresolvedChildSessions = removeString(coordination.UnresolvedChildSessions, childSessionID)
+		coordination.WaitingApprovalChildSessions = removeString(coordination.WaitingApprovalChildSessions, childSessionID)
 		coordination.CompletedChildSessions = removeString(coordination.CompletedChildSessions, childSessionID)
 		coordination.FailedChildSessions = removeString(coordination.FailedChildSessions, childSessionID)
 		coordination.CancelledChildSessions = removeString(coordination.CancelledChildSessions, childSessionID)
@@ -162,6 +178,7 @@ func resolveParentQueueJob(store *session.Store, parentSessionID, jobID, status 
 		}
 		wasParked = coordination.Parked
 		coordination.UnresolvedQueueJobs = removeString(coordination.UnresolvedQueueJobs, jobID)
+		coordination.WaitingApprovalQueueJobs = removeString(coordination.WaitingApprovalQueueJobs, jobID)
 		coordination.CompletedQueueJobs = removeString(coordination.CompletedQueueJobs, jobID)
 		coordination.FailedQueueJobs = removeString(coordination.FailedQueueJobs, jobID)
 		coordination.CancelledQueueJobs = removeString(coordination.CancelledQueueJobs, jobID)
@@ -182,6 +199,404 @@ func resolveParentQueueJob(store *session.Store, parentSessionID, jobID, status 
 		return restoreParentCoordinationAfterTransitionError(store, parentSessionID, previousCoordination, err)
 	}
 	return nil
+}
+
+// recordParentChildHumanWait persists a child session entering an approval-wait
+// or user-question-wait state, immediately releases its active concurrency slot
+// on disk so FIFO queued jobs can proceed, and enqueues a watermarked report
+// for the parent session's next turn boundary.
+func recordParentChildHumanWait(store *session.Store, meta session.SessionMetadata, state session.State, report *session.TaskReport) error {
+	parentID := strings.TrimSpace(meta.ParentSessionID)
+	if store == nil || parentID == "" || !session.IsHumanWaitState(state) {
+		return nil
+	}
+	yieldedJob, hasYieldedJob, err := store.YieldChildSlotForHumanWait(meta.ID, state)
+	if err != nil {
+		return err
+	}
+	watermarkKey := buildChildReportWatermarkKey(meta.QueueJobID, meta.ID, session.QueueStatusBlocked, state.Status, state.Phase, state.Turn)
+	var seq int64
+	var alreadyDelivered bool
+	_, _, err = store.MutateParentCoordination(parentID, func(coordination *session.ParentCoordination) error {
+		if coordination.ParentSessionID == "" {
+			*coordination = newParentCoordination(parentID)
+		}
+		if strings.TrimSpace(meta.QueueJobID) != "" {
+			if !containsStringValue(coordination.CompletedQueueJobs, meta.QueueJobID) &&
+				!containsStringValue(coordination.FailedQueueJobs, meta.QueueJobID) &&
+				!containsStringValue(coordination.CancelledQueueJobs, meta.QueueJobID) {
+				coordination.UnresolvedQueueJobs = appendUnique(coordination.UnresolvedQueueJobs, meta.QueueJobID)
+				coordination.WaitingApprovalQueueJobs = appendUnique(coordination.WaitingApprovalQueueJobs, meta.QueueJobID)
+			}
+		} else {
+			if !containsStringValue(coordination.CompletedChildSessions, meta.ID) &&
+				!containsStringValue(coordination.FailedChildSessions, meta.ID) &&
+				!containsStringValue(coordination.CancelledChildSessions, meta.ID) {
+				coordination.UnresolvedChildSessions = appendUnique(coordination.UnresolvedChildSessions, meta.ID)
+				coordination.WaitingApprovalChildSessions = appendUnique(coordination.WaitingApprovalChildSessions, meta.ID)
+			}
+		}
+		coordination.Parked = shouldParkParent(*coordination)
+		alreadyDelivered = containsStringValue(coordination.DeliveredReportKeys, watermarkKey)
+		if !alreadyDelivered {
+			coordination.NextReportSeq++
+			seq = coordination.NextReportSeq
+		}
+		return nil
+	})
+	if err != nil || alreadyDelivered {
+		return err
+	}
+	var notification session.BackgroundNotification
+	if hasYieldedJob {
+		notification = session.NewBackgroundNotification(yieldedJob)
+	} else if strings.TrimSpace(meta.QueueJobID) != "" {
+		if job, loadErr := store.LoadJobCoordinationSnapshot(meta.QueueJobID); loadErr == nil {
+			job.Status = session.QueueStatusBlocked
+			job.SessionID = meta.ID
+			job.SessionStatus = state.Status
+			job.StopReason = session.QueueStopReasonHumanWait
+			job.TaskReport = session.CloneTaskReport(report)
+			notification = session.NewBackgroundNotification(job)
+		} else {
+			notification = session.NewChildSessionNotification(meta, state, report, nil)
+		}
+	} else {
+		notification = session.NewChildSessionNotification(meta, state, report, nil)
+	}
+	notification.ReportSeq = seq
+	notification.WatermarkKey = watermarkKey
+	notification.StatusCategory = session.TaskReportStatusWaitingApproval
+	if report != nil {
+		notification.TaskReport = session.CloneTaskReport(report)
+		if strings.TrimSpace(report.FinalReply) != "" {
+			notification.FinalText = report.FinalReply
+		}
+	}
+	return store.EnsureBackgroundNotification(parentID, notification)
+}
+
+func buildChildReportWatermarkKey(queueJobID, childSessionID, queueStatus, sessionStatus, phase string, turn int) string {
+	if strings.TrimSpace(queueJobID) != "" {
+		return fmt.Sprintf("job:%s:%s:%s:%s:%d", strings.TrimSpace(queueJobID), strings.TrimSpace(queueStatus), strings.TrimSpace(sessionStatus), strings.TrimSpace(phase), turn)
+	}
+	return fmt.Sprintf("child:%s:%s:%s:%d", strings.TrimSpace(childSessionID), strings.TrimSpace(sessionStatus), strings.TrimSpace(phase), turn)
+}
+
+func notificationWatermarkKey(n session.BackgroundNotification) string {
+	if strings.TrimSpace(n.WatermarkKey) != "" {
+		return strings.TrimSpace(n.WatermarkKey)
+	}
+	if n.Source == session.BackgroundSourceCoordinationDeadlock {
+		return "deadlock:" + strings.TrimSpace(n.ID)
+	}
+	if strings.TrimSpace(n.QueueJobID) != "" {
+		return fmt.Sprintf("job:%s:%s:%s:%s", strings.TrimSpace(n.QueueJobID), strings.TrimSpace(n.Status), strings.TrimSpace(n.SessionStatus), strings.TrimSpace(n.StopReason))
+	}
+	return fmt.Sprintf("child:%s:%s:%s", strings.TrimSpace(n.SessionID), strings.TrimSpace(n.Status), strings.TrimSpace(n.SessionStatus))
+}
+
+func notificationTurnBoundaryCategory(n session.BackgroundNotification) string {
+	if cat := strings.TrimSpace(n.StatusCategory); cat != "" {
+		if cat == session.TaskReportStatusWaitingInput {
+			return session.TaskReportStatusWaitingApproval
+		}
+		return cat
+	}
+	if n.TaskReport != nil {
+		switch n.TaskReport.Status {
+		case session.TaskReportStatusWaitingApproval, session.TaskReportStatusWaitingInput:
+			return session.TaskReportStatusWaitingApproval
+		case session.TaskReportStatusBlocked:
+			return session.TaskReportStatusBlocked
+		case session.TaskReportStatusFailed, session.TaskReportStatusCancelled:
+			return session.TaskReportStatusFailed
+		case session.TaskReportStatusCompleted:
+			return session.TaskReportStatusCompleted
+		}
+	}
+	switch n.Status {
+	case session.QueueStatusBlocked:
+		if n.StopReason == session.QueueStopReasonHumanWait {
+			return session.TaskReportStatusWaitingApproval
+		}
+		return session.TaskReportStatusBlocked
+	case session.QueueStatusFailed, session.QueueStatusCancelled, "coordination_deadlock":
+		return session.TaskReportStatusFailed
+	case session.QueueStatusCompleted:
+		return session.TaskReportStatusCompleted
+	default:
+		return session.TaskReportStatusBlocked
+	}
+}
+
+func turnBoundaryCategoryRank(category string) int {
+	switch category {
+	case session.TaskReportStatusWaitingApproval, session.TaskReportStatusWaitingInput:
+		return 0
+	case session.TaskReportStatusBlocked:
+		return 1
+	case session.TaskReportStatusFailed, session.TaskReportStatusCancelled:
+		return 2
+	case session.TaskReportStatusCompleted:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// OrderTurnBoundaryNotifications orders buffered child reports for a parent
+// turn boundary: waiting_approval/blocked -> failed -> completed.
+func OrderTurnBoundaryNotifications(pending []session.BackgroundNotification) []session.BackgroundNotification {
+	out := make([]session.BackgroundNotification, len(pending))
+	copy(out, pending)
+	sort.SliceStable(out, func(i, j int) bool {
+		ri := turnBoundaryCategoryRank(notificationTurnBoundaryCategory(out[i]))
+		rj := turnBoundaryCategoryRank(notificationTurnBoundaryCategory(out[j]))
+		if ri != rj {
+			return ri < rj
+		}
+		if out[i].ReportSeq != out[j].ReportSeq && out[i].ReportSeq > 0 && out[j].ReportSeq > 0 {
+			return out[i].ReportSeq < out[j].ReportSeq
+		}
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return firstNonEmpty(out[i].QueueJobID, out[i].SessionID, out[i].ID) < firstNonEmpty(out[j].QueueJobID, out[j].SessionID, out[j].ID)
+	})
+	return out
+}
+
+// RecoverParentCoordinationAfterCrash inspects persisted local session and queue
+// files for parentSessionID after an abrupt restart/termination:
+//  1. Yielded human-wait children release any lingering active slot and queue
+//     one waiting_approval status report if above the delivery watermark.
+//  2. Unreported completed/failed/cancelled children recover their <task-report>
+//     and queue single-delivery notifications without duplicate execution.
+//  3. Interrupted rounds left in StatusRunning with a dead owner are marked
+//     failed once with a structured blocker receipt without silent re-execution.
+func RecoverParentCoordinationAfterCrash(store *session.Store, parentSessionID string) error {
+	return reconcileParentChildCrashAndWatermarks(store, parentSessionID, true)
+}
+
+func reconcileParentChildCrashAndWatermarks(store *session.Store, parentSessionID string, failDeadRunningRounds bool) error {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	if store == nil || parentSessionID == "" {
+		return nil
+	}
+	coordination, coordErr := store.LoadParentCoordination(parentSessionID)
+	if coordErr != nil {
+		if errors.Is(coordErr, fs.ErrNotExist) {
+			if !failDeadRunningRounds {
+				// Fast path: single-session turns with no parent-coordination.json
+				// have never delegated child sessions or queue jobs.
+				return nil
+			}
+		} else {
+			return coordErr
+		}
+	} else if !failDeadRunningRounds && len(coordination.UnresolvedChildSessions) == 0 && len(coordination.UnresolvedQueueJobs) == 0 {
+		return nil
+	}
+	if _, err := store.LoadMetadata(parentSessionID); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	children, err := store.ListChildren(parentSessionID, -1)
+	if err != nil {
+		return err
+	}
+	if len(children) == 0 {
+		return nil
+	}
+	existingNotifications, err := store.LoadBackgroundNotifications(parentSessionID)
+	if err != nil {
+		return err
+	}
+	hasNotifForKey := map[string]bool{}
+	for _, item := range existingNotifications {
+		hasNotifForKey[notificationWatermarkKey(item)] = true
+		if strings.TrimSpace(item.QueueJobID) != "" {
+			hasNotifForKey["job_any:"+item.QueueJobID+":"+item.Status] = true
+		}
+		if strings.TrimSpace(item.SessionID) != "" {
+			hasNotifForKey["child_any:"+item.SessionID+":"+item.SessionStatus] = true
+		}
+	}
+	deliveredKeys := map[string]bool{}
+	for _, k := range coordination.DeliveredReportKeys {
+		deliveredKeys[k] = true
+	}
+
+	for _, summary := range children {
+		childMeta, err := store.LoadMetadata(summary.ID)
+		if err != nil {
+			continue
+		}
+		childState, err := store.LoadState(summary.ID)
+		if err != nil {
+			continue
+		}
+		if childState.Status == session.StatusRunning && failDeadRunningRounds && !childHasLiveExecutionOwner(store, childMeta) {
+			childState.Status = session.StatusFailed
+			childState.Phase = "interrupt"
+			childState.IncompleteReason = "interrupted_round"
+			childState.PauseReason = ""
+			childState.LastError = "child execution round interrupted by process termination; reported once as failed without silent re-execution"
+			if err := store.SaveState(childMeta.ID, childState); err != nil {
+				return err
+			}
+			_ = store.AppendEvent(childMeta.ID, events.New(childMeta.ID, "session.failed", "interrupt", map[string]any{
+				"reason": "interrupted_round",
+				"error":  childState.LastError,
+			}))
+			_ = store.ReleaseDirectChildSlot(childMeta.ID)
+			if strings.TrimSpace(childMeta.QueueJobID) != "" {
+				if job, loadErr := store.LoadJobCoordinationSnapshot(childMeta.QueueJobID); loadErr == nil {
+					job.Status = session.QueueStatusFailed
+					job.SessionID = childMeta.ID
+					job.SessionStatus = session.StatusFailed
+					job.LastError = childState.LastError
+					clearQueueLeaseFields(&job)
+					_ = store.SaveJob(job)
+				}
+			}
+		}
+
+		if session.IsHumanWaitState(childState) {
+			report, _ := store.LoadTaskReportOptional(childMeta.ID)
+			if report == nil {
+				report, _ = buildAndPersistChildTaskReport(store, childMeta, childState, "", extractLatestChildFinalReply(store, childMeta.ID, childState), nil, nil)
+			}
+			if err := recordParentChildHumanWait(store, childMeta, childState, report); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if isTerminalSessionStatus(childState.Status) {
+			report, _ := store.LoadTaskReportOptional(childMeta.ID)
+			if report == nil {
+				report, _ = buildAndPersistChildTaskReport(store, childMeta, childState, "", extractLatestChildFinalReply(store, childMeta.ID, childState), nil, nil)
+			}
+			if strings.TrimSpace(childMeta.QueueJobID) != "" {
+				job, loadErr := store.LoadJob(childMeta.QueueJobID)
+				if loadErr == nil {
+					_ = resolveParentQueueJob(store, parentSessionID, job.ID, job.Status)
+					wkey := buildChildReportWatermarkKey(job.ID, childMeta.ID, job.Status, childState.Status, childState.Phase, childState.Turn)
+					if !deliveredKeys[wkey] && !hasNotifForKey[wkey] && !hasNotifForKey["job_any:"+job.ID+":"+job.Status] {
+						n := session.NewBackgroundNotification(job)
+						n.WatermarkKey = wkey
+						if report != nil {
+							n.TaskReport = session.CloneTaskReport(report)
+							if strings.TrimSpace(report.FinalReply) != "" {
+								n.FinalText = report.FinalReply
+							}
+						}
+						_ = store.EnsureBackgroundNotification(parentSessionID, n)
+					}
+				}
+			} else {
+				_ = resolveParentChildSession(store, parentSessionID, childMeta.ID, childState.Status)
+				// Direct synchronous spawns that already returned a tool result inside
+				// an active parent turn only need background notification recovery if
+				// they were tracked in ParentCoordination and unreported on disk.
+				wkey := buildChildReportWatermarkKey("", childMeta.ID, "", childState.Status, childState.Phase, childState.Turn)
+				wasTrackedUnresolved := containsStringValue(coordination.UnresolvedChildSessions, childMeta.ID)
+				if wasTrackedUnresolved && !deliveredKeys[wkey] && !hasNotifForKey[wkey] && !hasNotifForKey["child_any:"+childMeta.ID+":"+childState.Status] {
+					n := session.NewChildSessionNotification(childMeta, childState, report, nil)
+					n.WatermarkKey = wkey
+					_ = store.EnsureBackgroundNotification(parentSessionID, n)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func childHasLiveExecutionOwner(store *session.Store, childMeta session.SessionMetadata) bool {
+	if hasActiveChildHandle(store, childMeta.ID) {
+		return true
+	}
+	if strings.TrimSpace(childMeta.QueueJobID) != "" {
+		if job, err := store.LoadJobCoordinationSnapshot(childMeta.QueueJobID); err == nil {
+			if job.Status == session.QueueStatusRunning && session.QueueJobCanProgress(job) {
+				return true
+			}
+		}
+		return false
+	}
+	// Check if direct child has an active process-owned reservation.
+	resPath := fmt.Sprintf("%s/_queue/active_children/%s.json", store.Root(), childMeta.ID)
+	if _, err := os.Stat(resPath); err == nil {
+		// Let store slot inspection verify process liveness.
+		if ok, acquireErr := store.AcquireDirectChildSlot(childMeta.ParentSessionID, firstNonEmpty(childMeta.RootSessionID, childMeta.ParentSessionID), childMeta.ID+"__probe__", 1<<20); acquireErr == nil && ok {
+			_ = store.ReleaseDirectChildSlot(childMeta.ID + "__probe__")
+		}
+		if _, statAfter := os.Stat(resPath); statAfter == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func collectRunningChildSummaries(store *session.Store, parentSessionID string, coordSnapshot session.ParentCoordinationSnapshot) []RunningChildSummary {
+	if store == nil || strings.TrimSpace(parentSessionID) == "" || !coordSnapshot.HasCoordination {
+		return nil
+	}
+	coord := coordSnapshot.Coordination
+	if len(coord.UnresolvedQueueJobs) == 0 && len(coord.UnresolvedChildSessions) == 0 {
+		return nil
+	}
+	var running []RunningChildSummary
+	seenSessions := map[string]bool{}
+	for _, jobID := range coord.UnresolvedQueueJobs {
+		job, err := store.LoadJobCoordinationSnapshot(jobID)
+		if err != nil || job.Status != session.QueueStatusRunning {
+			continue
+		}
+		if strings.TrimSpace(job.SessionID) != "" {
+			if state, stateErr := store.LoadState(job.SessionID); stateErr == nil && session.IsHumanWaitState(state) {
+				continue
+			}
+			seenSessions[job.SessionID] = true
+		}
+		running = append(running, RunningChildSummary{
+			TaskID:     job.ID,
+			SessionID:  job.SessionID,
+			QueueJobID: job.ID,
+			AgentName:  job.AgentName,
+			AgentRole:  job.AgentRole,
+			Status:     session.TaskReportStatusRunning,
+			Model:      job.Model,
+		})
+	}
+	for _, childID := range coord.UnresolvedChildSessions {
+		if seenSessions[childID] {
+			continue
+		}
+		state, stateErr := store.LoadState(childID)
+		if stateErr != nil || state.Status != session.StatusRunning {
+			continue
+		}
+		meta, metaErr := store.LoadMetadata(childID)
+		if metaErr != nil {
+			continue
+		}
+		running = append(running, RunningChildSummary{
+			TaskID:     firstNonEmpty(meta.QueueJobID, meta.ID),
+			SessionID:  meta.ID,
+			QueueJobID: meta.QueueJobID,
+			AgentName:  meta.AgentName,
+			AgentRole:  meta.AgentRole,
+			Status:     session.TaskReportStatusRunning,
+			Phase:      state.Phase,
+			Model:      meta.Model,
+		})
+	}
+	return running
 }
 
 func newParentCoordination(parentSessionID string) session.ParentCoordination {
@@ -265,14 +680,6 @@ func removeString(items []string, item string) []string {
 	return out
 }
 
-// coordinationDeadlockReason inspects a parent's coordination record and reports
-// a non-empty reason when the parent is parked on unresolved work that can no
-// longer make progress on its own. This happens when every unresolved queue job
-// is blocked with a dead/absent owner and every unresolved child session is in a
-// non-terminal state with no live owner — i.e. nothing will ever wake the
-// parent. It is the cross-restart safety net behind the queue reaper: detection
-// here only wakes the model with facts; it never resolves the work itself.
-//
 //lint:ignore U1000 coordinationDeadlockReason is exercised by in-package liveness tests.
 func coordinationDeadlockReason(store *session.Store, parentSessionID string) (string, bool, error) {
 	info, err := coordinationDeadlockState(store, parentSessionID)
@@ -304,9 +711,6 @@ func coordinationDeadlockState(store *session.Store, parentSessionID string) (co
 				stalledJobs = append(stalledJobs, jobID)
 				continue
 			}
-			// A job that fails to load for reasons other than absence is treated
-			// as still potentially progressing so we never wake on a transient
-			// read or validation error.
 			return coordinationDeadlockInfo{}, nil
 		}
 		if session.QueueJobCanProgress(job) {
@@ -324,8 +728,6 @@ func coordinationDeadlockState(store *session.Store, parentSessionID string) (co
 			}
 			return coordinationDeadlockInfo{}, nil
 		}
-		// A child still running may be progressing in another process; only a
-		// non-terminal, non-running child counts as stalled here.
 		if state.Status == session.StatusRunning {
 			return coordinationDeadlockInfo{}, nil
 		}

@@ -151,6 +151,83 @@ func (s *Store) AcquireQueueChildResumeSlot(parentSessionID, queueJobID, childSe
 	return previous, acquired, err
 }
 
+// YieldChildSlotForHumanWait atomically releases any active concurrency slot
+// (direct child reservation or running queue job lease) when a delegated child
+// enters an approval-wait or user-question-wait state, so ready FIFO queued jobs
+// can execute immediately without starving behind human input.
+func (s *Store) YieldChildSlotForHumanWait(childSessionID string, state State) (QueueJob, bool, error) {
+	if err := validateStoreID("child session", childSessionID); err != nil {
+		return QueueJob{}, false, err
+	}
+	if !IsHumanWaitState(state) {
+		return QueueJob{}, false, nil
+	}
+	meta, metaErr := s.LoadMetadata(childSessionID)
+	report, _ := s.LoadTaskReportOptional(childSessionID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureQueueDirs(); err != nil {
+		return QueueJob{}, false, err
+	}
+	lockPath := filepath.Join(s.queueRoot(), "claim.lock")
+	var yieldedJob QueueJob
+	var hasYieldedJob bool
+	err := s.withFileLock(lockPath, func() error {
+		resPath := filepath.Join(s.directChildReservationDir(), childSessionID+".json")
+		if removeErr := os.Remove(resPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return removeErr
+		}
+		if metaErr != nil || strings.TrimSpace(meta.QueueJobID) == "" {
+			return nil
+		}
+		job, loadErr := s.loadQueueJobForCoordinationLocked(meta.QueueJobID)
+		if loadErr != nil {
+			if errors.Is(loadErr, os.ErrNotExist) {
+				return nil
+			}
+			return loadErr
+		}
+		if QueueJobLeaseWasReclaimed(job) {
+			return nil
+		}
+		if job.Status != QueueStatusRunning && job.Status != QueueStatusBlocked {
+			return nil
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		job.Status = QueueStatusBlocked
+		job.SessionID = childSessionID
+		job.SessionStatus = state.Status
+		job.StopReason = QueueStopReasonHumanWait
+		job.UpdatedAt = now
+		job.EffectiveWorkdir = meta.Workdir
+		job.EffectiveBudget = CloneEffectiveBudget(meta.EffectiveBudget)
+		if report != nil {
+			job.TaskReport = CloneTaskReport(report)
+			if strings.TrimSpace(report.FinalReply) != "" {
+				job.FinalText = report.FinalReply
+			}
+		}
+		if strings.TrimSpace(job.FinalText) == "" {
+			job.FinalText = state.LastAssistantExcerpt
+		}
+		if strings.TrimSpace(job.LastError) == "" {
+			job.LastError = "child session awaiting human input: " + firstNonEmpty(state.Phase, state.Status)
+		}
+		job.ClaimedBy = ""
+		job.ClaimedAt = ""
+		job.HeartbeatAt = ""
+		job.WorkerPID = 0
+		job.ProcessStartID = ""
+		if err := s.saveJobLocked(job); err != nil {
+			return err
+		}
+		yieldedJob = job
+		hasYieldedJob = true
+		return nil
+	})
+	return yieldedJob, hasYieldedJob, err
+}
+
 func (s *Store) ReleaseDirectChildSlot(childSessionID string) error {
 	if err := validateStoreID("child session", childSessionID); err != nil {
 		return err
@@ -201,7 +278,17 @@ func (s *Store) activeDirectChildReservationsByRootLocked() (map[string]int, err
 		if state, stateErr := s.LoadState(reservation.SessionID); stateErr == nil {
 			childState = state
 			hasChildState = true
-			if state.Status != StatusRunning {
+			if IsHumanWaitState(state) {
+				stateAt, parseErr := time.Parse(time.RFC3339Nano, state.UpdatedAt)
+				if parseErr != nil || !createdAt.After(stateAt) {
+					// A child parked on human approval or user input yields its
+					// active concurrency slot immediately unless a newer resume
+					// reservation was just created after state.UpdatedAt.
+					keep = false
+					reclaimReason = "awaiting_human_input_slot_yield"
+				}
+			}
+			if keep && state.Status != StatusRunning {
 				// Direct spawn/resume reserves capacity immediately before the
 				// session transitions to running. Keep that short provisional
 				// claim, but bound it so a failed pre-run path cannot leak forever.

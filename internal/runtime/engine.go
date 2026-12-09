@@ -54,6 +54,9 @@ type Engine struct {
 	// the background wait finds no result and is about to block, so a test can
 	// tell an engine that blocks from one that returns early.
 	beforeBackgroundWaitBlock func()
+	// suppressChildBudgetHeartbeat is set only by package tests to freeze child
+	// lease heartbeat renewals and exercise in-flight heartbeat TTL expiry.
+	suppressChildBudgetHeartbeat bool
 }
 
 type RunnerInterface interface {
@@ -307,6 +310,9 @@ func (r RunResult) FailureDiagnostic() string {
 const modelDegenerationNoProgressReason = "model_degeneration_no_progress"
 
 func (e *Engine) triggerActiveHook(ctx context.Context, hookManager *hooks.Manager, point string, payload map[string]any) (map[string]any, error) {
+	if hookManager == nil {
+		return payload, nil
+	}
 	callCtx, cancel := context.WithCancel(ctx)
 	e.control.setCancel(cancel)
 	defer func() {
@@ -959,6 +965,29 @@ func (e *Engine) Run(ctx context.Context, meta session.SessionMetadata, state se
 				_ = writeSessionSummary(e.store, meta.ID)
 				_ = writeLongRunCheckpoint(e.store, meta.ID)
 				return RunResult{SessionID: meta.ID, Status: state.Status, LastError: state.LastError}, nil
+			}
+		}
+
+		if updatedBudget, subBudgetReason, subErr := e.accountChildSubBudgetTurn(&meta, state.Turn, snapshot, result); subErr != nil {
+			return e.fail(ctx, meta, state, subErr, hookManager)
+		} else if subBudgetReason != "" {
+			hasFinishCall := false
+			for _, tc := range result.ToolCalls {
+				if tc.Name == "finish" {
+					hasFinishCall = true
+					break
+				}
+			}
+			tokenOverrun := updatedBudget != nil && updatedBudget.MaxTokens > 0 && updatedBudget.UsedTokens > updatedBudget.MaxTokens
+			leaseOrHeartbeatExpired := subBudgetReason == session.ChildBudgetLeaseExpiredReason || subBudgetReason == session.ChildBudgetHeartbeatExpiredReason
+			if tokenOverrun || leaseOrHeartbeatExpired || !hasFinishCall && len(result.ToolCalls) == 0 {
+				if len(result.ToolCalls) > 0 {
+					toolResults := syntheticToolResults(result.ToolCalls, fmt.Sprintf("Error: child sub-budget limit reached (%s); this tool call was not executed", subBudgetReason))
+					if err := e.appendFinalizedToolResults(meta.ID, toolResults); err != nil {
+						return RunResult{}, err
+					}
+				}
+				return e.terminateChildSubBudget(ctx, meta, state, subBudgetReason, hookManager, budgetRun)
 			}
 		}
 
@@ -1969,6 +1998,12 @@ func (e *Engine) awaitingModelInput(ctx context.Context, meta session.SessionMet
 		return RunResult{}, fmt.Errorf("record session.awaiting_input event for model wait: %w", err)
 	}
 	result := RunResult{SessionID: meta.ID, Status: state.Status, FinalText: request.Display}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		report, _ := buildAndPersistChildTaskReport(e.store, meta, state, "", result.FinalText, nil, nil)
+		if err := recordParentChildHumanWait(e.store, meta, state, report); err != nil {
+			return result, err
+		}
+	}
 	if err := e.reconcileLinkedQueueJob(meta.ID); err != nil {
 		return result, err
 	}
@@ -2238,13 +2273,22 @@ func coordinationDeadlockNotificationMatchesReason(notification session.Backgrou
 }
 
 func (e *Engine) backgroundNotificationReady(sessionID string) (bool, error) {
+	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, false)
 	notifications, err := e.store.LoadBackgroundNotifications(sessionID)
 	if err != nil {
 		return false, err
 	}
+	delivered := map[string]bool{}
+	if coord, coordErr := e.store.LoadParentCoordination(sessionID); coordErr == nil {
+		for _, key := range coord.DeliveredReportKeys {
+			delivered[key] = true
+		}
+	}
 	for _, notification := range notifications {
 		if notification.DeliveryStatus == session.BackgroundNotificationPending {
-			return true, nil
+			if !delivered[notificationWatermarkKey(notification)] {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -2298,6 +2342,12 @@ func (e *Engine) awaitingPlanApproval(ctx context.Context, meta session.SessionM
 		return RunResult{}, fmt.Errorf("record session.awaiting_input event for plan_approval: %w", err)
 	}
 	result := RunResult{SessionID: meta.ID, Status: state.Status, FinalText: "Plan Mode is awaiting approval."}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		report, _ := buildAndPersistChildTaskReport(e.store, meta, state, "", result.FinalText, nil, nil)
+		if err := recordParentChildHumanWait(e.store, meta, state, report); err != nil {
+			return result, err
+		}
+	}
 	if err := e.reconcileLinkedQueueJob(meta.ID); err != nil {
 		return result, err
 	}
@@ -2323,6 +2373,12 @@ func (e *Engine) awaitingPlanInput(ctx context.Context, meta session.SessionMeta
 		return RunResult{}, fmt.Errorf("record session.awaiting_input event for plan_input: %w", err)
 	}
 	result := RunResult{SessionID: meta.ID, Status: state.Status, FinalText: "Plan Mode is awaiting user input."}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		report, _ := buildAndPersistChildTaskReport(e.store, meta, state, "", result.FinalText, nil, nil)
+		if err := recordParentChildHumanWait(e.store, meta, state, report); err != nil {
+			return result, err
+		}
+	}
 	if err := e.reconcileLinkedQueueJob(meta.ID); err != nil {
 		return result, err
 	}
@@ -2377,6 +2433,11 @@ func (e *Engine) complete(ctx context.Context, meta session.SessionMetadata, sta
 		return RunResult{}, fmt.Errorf("record session.completed event: %w", err)
 	}
 	result := RunResult{SessionID: meta.ID, Status: state.Status, FinalText: text}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		if report, reportErr := buildAndPersistChildTaskReport(e.store, meta, state, "", text, nil, nil); reportErr == nil && report != nil {
+			result.FinalText = report.FinalReply
+		}
+	}
 	if err := e.reconcileLinkedQueueJob(meta.ID); err != nil {
 		return result, err
 	}
@@ -2395,6 +2456,9 @@ func (e *Engine) pauseForReason(ctx context.Context, meta session.SessionMetadat
 			checkpointErr = errors.New(childBudgetCheckpointFailureReason)
 		}
 		return e.fail(context.WithoutCancel(ctx), meta, state, checkpointErr, hookManager)
+	}
+	if session.IsChildSubBudgetTerminalReason(reason) {
+		return e.terminateChildSubBudget(ctx, meta, state, reason, hookManager, budgetRun)
 	}
 	if session.IsChildBudgetPauseReason(reason) {
 		return e.pauseChildBudget(ctx, meta, state, reason, hookManager, budgetRun)
@@ -2471,7 +2535,80 @@ func (e *Engine) pause(ctx context.Context, meta session.SessionMetadata, state 
 // background notification is written, so the master model can decide whether to
 // re-prompt the child to converge, stop it, or continue itself. This is liveness
 // recovery, not a workflow decision: the runtime never resolves the work itself.
+func (e *Engine) terminateChildSubBudget(ctx context.Context, meta session.SessionMetadata, state session.State, reason string, hookManager *hooks.Manager, budgetRun *childBudgetRun) (RunResult, error) {
+	hookCtx := ctx
+	if ctx != nil && ctx.Err() != nil {
+		hookCtx = context.WithoutCancel(ctx)
+	}
+	budget := session.CloneEffectiveBudget(meta.EffectiveBudget)
+	var err error
+	if budgetRun != nil {
+		budget, err = budgetRun.finish(state.Turn, reason)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("persist exhausted child sub-budget: %w", err)
+		}
+	} else if budget != nil {
+		budget.Status = session.BudgetStatusExhausted
+		budget.LastReason = reason
+		session.RefreshEffectiveBudget(budget, state.Turn)
+		if err := persistEffectiveBudget(e.store, meta, budget); err != nil {
+			return RunResult{}, fmt.Errorf("persist exhausted child sub-budget: %w", err)
+		}
+	}
+	meta.EffectiveBudget = session.CloneEffectiveBudget(budget)
+	hookErrorSuffix := ""
+	if hookManager != nil {
+		if _, hookErr := hookManager.Trigger(hookCtx, "session.fail", sessionHookPayload(meta, session.StatusFailed)); hookErr != nil {
+			hookErrorSuffix = "; session.fail hook: " + hookErr.Error()
+		}
+	}
+	state.Status = session.StatusFailed
+	state.Phase = "interrupt"
+	state.IncompleteReason = reason
+	state.PauseReason = ""
+	state.LastError = fmt.Sprintf("child terminated cleanly on sub-budget/lease cap: %s%s", reason, hookErrorSuffix)
+	if saveErr := e.store.SaveState(meta.ID, state); saveErr != nil {
+		return RunResult{}, saveErr
+	}
+	report, reportErr := buildAndPersistChildTaskReport(e.store, meta, state, "", extractLatestChildFinalReply(e.store, meta.ID, state), nil, nil)
+	if reportErr != nil {
+		return RunResult{}, fmt.Errorf("persist sub-budget blocker task report: %w", reportErr)
+	}
+	eventData := effectiveBudgetEventData(budget)
+	eventData["reason"] = reason
+	eventData["turn"] = state.Turn
+	eventData["parent_session_id"] = meta.ParentSessionID
+	eventData["queue_job_id"] = meta.QueueJobID
+	if report != nil && report.Blocker != nil {
+		eventData["blocker_code"] = report.Blocker.Code
+		eventData["abandonment"] = report.Blocker.Abandonment
+	}
+	if err := e.appendEvent(meta.ID, "session.child_budget.exceeded", state.Phase, eventData); err != nil {
+		return RunResult{}, fmt.Errorf("record session.child_budget.exceeded event: %w", err)
+	}
+	if err := e.appendEvent(meta.ID, "session.failed", state.Phase, map[string]any{
+		"reason": reason,
+		"error":  state.LastError,
+	}); err != nil {
+		return RunResult{}, fmt.Errorf("record session.failed event for %s: %w", reason, err)
+	}
+	finalReply := ""
+	if report != nil {
+		finalReply = report.FinalReply
+	}
+	result := RunResult{SessionID: meta.ID, Status: state.Status, FinalText: finalReply, LastError: state.LastError}
+	if reconcileErr := e.reconcileLinkedQueueJob(meta.ID); reconcileErr != nil {
+		return result, reconcileErr
+	}
+	_ = writeSessionSummary(e.store, meta.ID)
+	_ = writeLongRunCheckpoint(e.store, meta.ID)
+	return result, nil
+}
+
 func (e *Engine) pauseChildBudget(ctx context.Context, meta session.SessionMetadata, state session.State, reason string, hookManager *hooks.Manager, budgetRun *childBudgetRun) (RunResult, error) {
+	if session.IsChildSubBudgetTerminalReason(reason) {
+		return e.terminateChildSubBudget(ctx, meta, state, reason, hookManager, budgetRun)
+	}
 	budget := session.CloneEffectiveBudget(meta.EffectiveBudget)
 	var err error
 	if budgetRun != nil {
@@ -2616,6 +2753,9 @@ func (e *Engine) fail(ctx context.Context, meta session.SessionMetadata, state s
 	}
 	if appendErr := e.appendEvent(meta.ID, "session.failed", state.Phase, map[string]any{"error": state.LastError}); appendErr != nil {
 		return RunResult{}, fmt.Errorf("record session.failed event after %v: %w", err, appendErr)
+	}
+	if strings.TrimSpace(meta.ParentSessionID) != "" {
+		_, _ = buildAndPersistChildTaskReport(e.store, meta, state, "", extractLatestChildFinalReply(e.store, meta.ID, state), nil, nil)
 	}
 	result := RunResult{SessionID: meta.ID, Status: state.Status, LastError: state.LastError}
 	if reconcileErr := e.reconcileLinkedQueueJob(meta.ID); reconcileErr != nil {
@@ -3185,24 +3325,92 @@ func (e *Engine) rollbackSteerMessageAndGoal(sessionID, messageID string, goalHi
 
 func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetadata, hookManager *hooks.Manager) (int, error) {
 	sessionID := meta.ID
+	_ = reconcileParentChildCrashAndWatermarks(e.store, sessionID, false)
 	notifications, err := e.store.LoadBackgroundNotifications(sessionID)
 	if err != nil {
 		return 0, err
 	}
-	pending := make([]session.BackgroundNotification, 0, len(notifications))
-	for _, notification := range notifications {
-		if notification.DeliveryStatus == session.BackgroundNotificationPending {
-			pending = append(pending, notification)
+	coordSnapshot, coordSnapshotErr := e.store.SnapshotParentCoordination(sessionID)
+	if coordSnapshotErr != nil {
+		return 0, coordSnapshotErr
+	}
+	deliveredKeys := map[string]bool{}
+	nextSeq := int64(0)
+	if coordSnapshot.HasCoordination {
+		for _, k := range coordSnapshot.Coordination.DeliveredReportKeys {
+			deliveredKeys[k] = true
+		}
+		nextSeq = coordSnapshot.Coordination.NextReportSeq
+		if coordSnapshot.Coordination.DeliveryWatermarkSeq > nextSeq {
+			nextSeq = coordSnapshot.Coordination.DeliveryWatermarkSeq
 		}
 	}
+
+	pending := make([]session.BackgroundNotification, 0, len(notifications))
+	skippedAlreadyWatermarked := false
+	for i := range notifications {
+		if notifications[i].DeliveryStatus != session.BackgroundNotificationPending {
+			continue
+		}
+		wkey := notificationWatermarkKey(notifications[i])
+		if deliveredKeys[wkey] {
+			notifications[i].DeliveryStatus = session.BackgroundNotificationAccepted
+			skippedAlreadyWatermarked = true
+			continue
+		}
+		if notifications[i].TaskReport == nil && strings.TrimSpace(notifications[i].SessionID) != "" && notifications[i].Source != session.BackgroundSourceCoordinationDeadlock {
+			if report, loadErr := e.store.LoadTaskReportOptional(notifications[i].SessionID); loadErr == nil && report != nil {
+				notifications[i].TaskReport = report
+				if strings.TrimSpace(report.FinalReply) != "" {
+					notifications[i].FinalText = report.FinalReply
+				}
+			}
+		}
+		if notifications[i].ReportSeq <= 0 {
+			nextSeq++
+			notifications[i].ReportSeq = nextSeq
+		} else if notifications[i].ReportSeq > nextSeq {
+			nextSeq = notifications[i].ReportSeq
+		}
+		notifications[i].WatermarkKey = wkey
+		notifications[i].StatusCategory = notificationTurnBoundaryCategory(notifications[i])
+		pending = append(pending, notifications[i])
+	}
 	if len(pending) == 0 {
+		if skippedAlreadyWatermarked {
+			_ = e.store.UpdateBackgroundNotifications(sessionID, notifications)
+		}
 		return 0, nil
 	}
+
+	ordered := OrderTurnBoundaryNotifications(pending)
+	runningSiblings := collectRunningChildSummaries(e.store, sessionID, coordSnapshot)
+	maxDeliveredSeq := nextSeq
+	newDeliveredKeys := make([]string, 0, len(ordered))
+	for _, item := range ordered {
+		if item.ReportSeq > maxDeliveredSeq {
+			maxDeliveredSeq = item.ReportSeq
+		}
+		newDeliveredKeys = append(newDeliveredKeys, notificationWatermarkKey(item))
+	}
+
 	payload := map[string]any{
-		"background_results": backgroundPayload(pending),
+		"delivery_watermark_seq": maxDeliveredSeq,
+		"status_order":           []string{"waiting_approval", "blocked", "failed", "completed", "running"},
+		"background_results":     backgroundPayload(ordered),
+	}
+	if len(runningSiblings) > 0 {
+		payload["running"] = runningSiblings
 	}
 	data, _ := json.MarshalIndent(payload, "", "  ")
-	text := backgroundHandoffReferenceHeader(pending) + "\n<background-agent-results>\n" + string(data) + "\n</background-agent-results>"
+	var reportTags strings.Builder
+	for _, item := range ordered {
+		if item.TaskReport != nil {
+			reportTags.WriteString("\n")
+			reportTags.WriteString(session.FormatTaskReportBlock(*item.TaskReport))
+		}
+	}
+	text := backgroundHandoffReferenceHeader(ordered) + reportTags.String() + "\n<background-agent-results>\n" + string(data) + "\n</background-agent-results>"
 	hookPayload, err := e.triggerActiveHook(ctx, hookManager, "user.message", map[string]any{
 		"session_id": meta.ID,
 		"text":       text,
@@ -3216,7 +3424,7 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 	}
 	rawHandoffText := text
 	handoffResult := e.finalizeToolResultForContext(sessionID, session.ToolResult{
-		ToolCallID:    "background-" + pending[0].ID,
+		ToolCallID:    "background-" + ordered[0].ID,
 		Name:          "background_handoff",
 		LLMOutput:     rawHandoffText,
 		DisplayOutput: rawHandoffText,
@@ -3224,7 +3432,7 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 	text = handoffResult.LLMOutput
 	policy := effectiveToolOutputPolicy(e.cfg)
 	if len(rawHandoffText) > policy.LLMOutputMaxBytes {
-		referenceNotice := backgroundHandoffReferenceHeader(pending)
+		referenceNotice := backgroundHandoffReferenceHeader(ordered)
 		if artifactPath, _ := handoffResult.Metadata["artifact_path"].(string); artifactPath != "" {
 			if complete, _ := handoffResult.Metadata["artifact_complete"].(bool); complete {
 				referenceNotice += " Complete artifact: " + artifactPath + "."
@@ -3239,9 +3447,10 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 	}
 	msg := session.NewMessage("user", text)
 	msg.Meta = map[string]any{
-		"source":         "background_results",
-		"count":          len(pending),
-		"handoff_budget": handoffResult.Metadata,
+		"source":                 "background_results",
+		"count":                  len(ordered),
+		"delivery_watermark_seq": maxDeliveredSeq,
+		"handoff_budget":         handoffResult.Metadata,
 	}
 	if err := e.store.AppendMessage(sessionID, msg); err != nil {
 		return 0, err
@@ -3257,19 +3466,45 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 		}
 		return 0, err
 	}
+	if coordSnapshot.HasCoordination {
+		now := timeNow().UTC().Format(time.RFC3339Nano)
+		_, _, coordErr := e.store.MutateParentCoordination(sessionID, func(coordination *session.ParentCoordination) error {
+			if maxDeliveredSeq > coordination.DeliveryWatermarkSeq {
+				coordination.DeliveryWatermarkSeq = maxDeliveredSeq
+			}
+			if maxDeliveredSeq > coordination.NextReportSeq {
+				coordination.NextReportSeq = maxDeliveredSeq
+			}
+			coordination.LastDeliveredAt = now
+			for _, k := range newDeliveredKeys {
+				coordination.DeliveredReportKeys = appendUnique(coordination.DeliveredReportKeys, k)
+			}
+			return nil
+		})
+		if coordErr != nil {
+			_ = e.store.RestorePendingBackgroundNotifications(sessionID, ordered)
+			_ = e.store.RemoveLastMessageIfID(sessionID, msg.ID)
+			return 0, coordErr
+		}
+	}
 	acceptanceEvents := []events.Event{
 		events.New(sessionID, "user.message", "control_drain", map[string]any{
-			"text":   text,
-			"mode":   meta.Mode,
-			"source": "background_results",
-			"count":  len(pending),
+			"text":                   text,
+			"mode":                   meta.Mode,
+			"source":                 "background_results",
+			"count":                  len(ordered),
+			"delivery_watermark_seq": maxDeliveredSeq,
 		}),
 		events.New(sessionID, "session.background.accepted", "control_drain", map[string]any{
-			"count": len(pending),
+			"count":                  len(ordered),
+			"delivery_watermark_seq": maxDeliveredSeq,
 		}),
 	}
 	if err := e.appendEvents(sessionID, acceptanceEvents); err != nil {
-		if rollbackErr := e.store.RestorePendingBackgroundNotifications(sessionID, pending); rollbackErr != nil {
+		if coordSnapshot.HasCoordination {
+			_ = e.store.RestoreParentCoordination(sessionID, coordSnapshot)
+		}
+		if rollbackErr := e.store.RestorePendingBackgroundNotifications(sessionID, ordered); rollbackErr != nil {
 			if messageRollbackErr := e.store.RemoveLastMessageIfID(sessionID, msg.ID); messageRollbackErr != nil {
 				return 0, fmt.Errorf("record background-results acceptance events after restoring background notifications failed with %v and rolling back background message failed with %v: %w", rollbackErr, messageRollbackErr, err)
 			}
@@ -3280,14 +3515,15 @@ func (e *Engine) drainBackground(ctx context.Context, meta session.SessionMetada
 		}
 		return 0, fmt.Errorf("record background-results acceptance events: %w", err)
 	}
-	return len(pending), nil
+	return len(ordered), nil
 }
 
 func backgroundHandoffReferenceHeader(notifications []session.BackgroundNotification) string {
 	var builder strings.Builder
 	builder.WriteString("Background references (durable facts):")
 	for _, notification := range notifications {
-		fmt.Fprintf(&builder, " job=%s session=%s status=%s;", notification.QueueJobID, notification.SessionID, notification.Status)
+		cat := notificationTurnBoundaryCategory(notification)
+		fmt.Fprintf(&builder, " job=%s session=%s status=%s category=%s;", notification.QueueJobID, notification.SessionID, notification.Status, cat)
 	}
 	return builder.String()
 }
@@ -3295,21 +3531,37 @@ func backgroundHandoffReferenceHeader(notifications []session.BackgroundNotifica
 func backgroundPayload(notifications []session.BackgroundNotification) []map[string]any {
 	out := make([]map[string]any, 0, len(notifications))
 	for _, notification := range notifications {
-		out = append(out, map[string]any{
+		finalText := notification.FinalText
+		if notification.TaskReport != nil && strings.TrimSpace(notification.TaskReport.FinalReply) != "" {
+			finalText = notification.TaskReport.FinalReply
+		} else if len(finalText) > session.TaskReportMaxReplyBytes {
+			pointer := ""
+			if strings.TrimSpace(notification.SessionID) != "" {
+				pointer = "sessions/" + strings.TrimSpace(notification.SessionID) + "/messages.jsonl"
+			}
+			finalText, _, _, _, _, _, _ = session.TruncateTaskReportReply(finalText, pointer)
+		}
+		entry := map[string]any{
 			"queue_job_id":      notification.QueueJobID,
 			"session_id":        notification.SessionID,
 			"agent_name":        notification.AgentName,
 			"agent_role":        notification.AgentRole,
 			"status":            notification.Status,
+			"status_category":   notificationTurnBoundaryCategory(notification),
 			"session_status":    notification.SessionStatus,
 			"stop_reason":       notification.StopReason,
 			"requested_workdir": notification.RequestedWorkdir,
 			"effective_workdir": notification.EffectiveWorkdir,
 			"visible_paths":     append([]string(nil), notification.VisiblePaths...),
-			"final_text":        notification.FinalText,
+			"final_text":        finalText,
 			"last_error":        notification.LastError,
 			"resume_parent":     notification.ResumeParent,
-		})
+			"report_seq":        notification.ReportSeq,
+		}
+		if notification.TaskReport != nil {
+			entry["task_report"] = notification.TaskReport
+		}
+		out = append(out, entry)
 	}
 	return out
 }

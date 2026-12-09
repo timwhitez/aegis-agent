@@ -214,10 +214,11 @@ type SteerConfig struct {
 }
 
 type MultiAgentConfig struct {
-	Enabled           bool `yaml:"enabled"`
-	MaxDepth          int  `yaml:"max_depth"`
-	MaxActiveChildren int  `yaml:"max_active_children"`
-	CancelGraceSec    int  `yaml:"cancel_grace_sec"`
+	Enabled           bool                            `yaml:"enabled"`
+	MaxDepth          int                             `yaml:"max_depth"`
+	MaxActiveChildren int                             `yaml:"max_active_children"`
+	CancelGraceSec    int                             `yaml:"cancel_grace_sec"`
+	WorkerProfiles    map[string]RoleProviderOverride `yaml:"worker_profiles,omitempty"`
 }
 
 type IsolationConfig struct {
@@ -239,12 +240,16 @@ type QueueConfig struct {
 // and MaxTurns are deprecated read-compatibility aliases migrated during
 // normalization; new config writes use the explicit accounting names.
 type ChildBudgetConfig struct {
-	MaxActiveRuntimeSec       int `yaml:"max_active_runtime_sec"`
-	MaxElapsedSec             int `yaml:"max_elapsed_sec"`
-	MaxTurnsPerAttempt        int `yaml:"max_turns_per_attempt"`
-	ActiveRuntimeCheckpointMS int `yaml:"active_runtime_checkpoint_ms"`
-	MaxWallClockSec           int `yaml:"max_wall_clock_sec,omitempty"`
-	MaxTurns                  int `yaml:"max_turns,omitempty"`
+	MaxActiveRuntimeSec       int   `yaml:"max_active_runtime_sec"`
+	MaxElapsedSec             int   `yaml:"max_elapsed_sec"`
+	MaxTurnsPerAttempt        int   `yaml:"max_turns_per_attempt"`
+	MaxTokens                 int64 `yaml:"max_tokens,omitempty"`
+	MaxRequests               int   `yaml:"max_requests,omitempty"`
+	LeaseTTLSec               int   `yaml:"lease_ttl_sec,omitempty"`
+	HeartbeatTTLMS            int64 `yaml:"heartbeat_ttl_ms,omitempty"`
+	ActiveRuntimeCheckpointMS int   `yaml:"active_runtime_checkpoint_ms"`
+	MaxWallClockSec           int   `yaml:"max_wall_clock_sec,omitempty"`
+	MaxTurns                  int   `yaml:"max_turns,omitempty"`
 }
 
 type ShellConfig struct {
@@ -557,6 +562,18 @@ func normalizeConfig(cfg *Config, cwd string) {
 	normalizeRoleProviderOverride(&cfg.RoleProviders.Generator)
 	normalizeRoleProviderOverride(&cfg.RoleProviders.Evaluator)
 	normalizeRoleProviderOverride(&cfg.RoleProviders.Explorer)
+	if len(cfg.Runtime.MultiAgent.WorkerProfiles) > 0 {
+		normalizedProfiles := make(map[string]RoleProviderOverride, len(cfg.Runtime.MultiAgent.WorkerProfiles))
+		for rawName, profile := range cfg.Runtime.MultiAgent.WorkerProfiles {
+			name := strings.ToLower(strings.TrimSpace(rawName))
+			if name == "" {
+				continue
+			}
+			normalizeRoleProviderOverride(&profile)
+			normalizedProfiles[name] = profile
+		}
+		cfg.Runtime.MultiAgent.WorkerProfiles = normalizedProfiles
+	}
 	for name, provider := range cfg.Providers {
 		provider.APIProvider = normalizeAPIProvider(provider.APIProvider)
 		provider.ReasoningSummary = normalizeReasoningSummary(provider.ReasoningSummary)
@@ -696,6 +713,18 @@ func normalizeChildBudget(budget *ChildBudgetConfig) {
 	}
 	if budget.MaxTurnsPerAttempt < 0 {
 		budget.MaxTurnsPerAttempt = 0
+	}
+	if budget.MaxTokens < 0 {
+		budget.MaxTokens = 0
+	}
+	if budget.MaxRequests < 0 {
+		budget.MaxRequests = 0
+	}
+	if budget.LeaseTTLSec < 0 {
+		budget.LeaseTTLSec = 0
+	}
+	if budget.HeartbeatTTLMS < 0 {
+		budget.HeartbeatTTLMS = 0
 	}
 	if budget.ActiveRuntimeCheckpointMS <= 0 {
 		budget.ActiveRuntimeCheckpointMS = DefaultChildBudgetActiveRuntimeCheckpointMS
@@ -981,6 +1010,32 @@ func (c *Config) ProviderSource(name string) string {
 	return ProviderSourceFile
 }
 
+// HasLoadedConfigFile reports whether LoadWithReport read at least one config file.
+func (c *Config) HasLoadedConfigFile() bool {
+	if c == nil || !c.loadReport.Complete {
+		return false
+	}
+	for _, source := range c.loadReport.Sources {
+		if source.Outcome == "loaded" {
+			return true
+		}
+	}
+	return false
+}
+
+// WorkerModelProfile looks up an explicitly configured worker model profile by name.
+func (c *Config) WorkerModelProfile(name string) (RoleProviderOverride, bool) {
+	if c == nil || len(c.Runtime.MultiAgent.WorkerProfiles) == 0 {
+		return RoleProviderOverride{}, false
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return RoleProviderOverride{}, false
+	}
+	profile, ok := c.Runtime.MultiAgent.WorkerProfiles[key]
+	return profile, ok
+}
+
 // MarkProviderDeclared marks a provider profile as explicitly declared so
 // subsequent writes preserve it without materializing untouched builtin defaults.
 func (c *Config) MarkProviderDeclared(name string) {
@@ -1197,7 +1252,15 @@ func ValidateProvidersConfig(cfg *Config) error {
 			return fmt.Errorf("provider %s: %w", name, err)
 		}
 	}
-	return ValidateRoleProviders(cfg)
+	if err := ValidateRoleProviders(cfg); err != nil {
+		return err
+	}
+	for name, profile := range cfg.Runtime.MultiAgent.WorkerProfiles {
+		if err := ValidateRoleProviderOverride(cfg, "worker_profiles."+name, profile); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func boolPtr(value bool) *bool {

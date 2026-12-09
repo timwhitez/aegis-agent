@@ -12,6 +12,11 @@ const (
 	ChildBudgetActiveRuntimeExceededReason    = "child_budget_active_runtime_exceeded"
 	ChildBudgetAbsoluteDeadlineExceededReason = "child_budget_absolute_deadline_exceeded"
 	ChildBudgetLegacyWallClockExceededReason  = "child_budget_wallclock_exceeded"
+
+	ChildBudgetTokensExceededReason   = "child_budget_tokens_exceeded"
+	ChildBudgetRequestsExceededReason = "child_budget_requests_exceeded"
+	ChildBudgetLeaseExpiredReason     = "child_budget_lease_expired"
+	ChildBudgetHeartbeatExpiredReason = "child_budget_heartbeat_expired"
 )
 
 func NewEffectiveBudget(source string, maxTurns int, maxActiveRuntimeSec int, maxElapsedSec int, startTurn int, createdAt time.Time) *EffectiveBudget {
@@ -45,6 +50,66 @@ func NewEffectiveBudget(source string, maxTurns int, maxActiveRuntimeSec int, ma
 	return budget
 }
 
+func ApplyChildSubBudget(budget *EffectiveBudget, sub ChildSubBudget, startTurn int, createdAt time.Time) error {
+	if budget == nil {
+		return errors.New("effective budget is nil")
+	}
+	if sub.MaxTokens < 0 || sub.MaxRequests < 0 || sub.LeaseTTLSec < 0 || sub.HeartbeatTTLMS < 0 || sub.MaxTurns < 0 {
+		return errors.New("child sub-budget limits must be non-negative")
+	}
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	applied := false
+	if sub.MaxTokens > 0 {
+		if budget.MaxTokens <= 0 || sub.MaxTokens < budget.MaxTokens {
+			budget.MaxTokens = sub.MaxTokens
+		}
+		applied = true
+	}
+	if sub.MaxRequests > 0 {
+		if budget.MaxRequests <= 0 || sub.MaxRequests < budget.MaxRequests {
+			budget.MaxRequests = sub.MaxRequests
+		}
+		applied = true
+	}
+	if sub.LeaseTTLSec > 0 {
+		ttlMS := int64(sub.LeaseTTLSec) * int64(time.Second/time.Millisecond)
+		expiresAt := createdAt.Add(time.Duration(sub.LeaseTTLSec) * time.Second).UTC()
+		if budget.MaxLeaseTTLMS <= 0 || ttlMS < budget.MaxLeaseTTLMS {
+			budget.MaxLeaseTTLMS = ttlMS
+		}
+		if existing, ok := EffectiveBudgetLeaseDeadline(budget); !ok || expiresAt.Before(existing) {
+			budget.LeaseExpiresAt = expiresAt.Format(time.RFC3339Nano)
+		}
+		applied = true
+	}
+	if sub.HeartbeatTTLMS > 0 {
+		if budget.HeartbeatTTLMS <= 0 || sub.HeartbeatTTLMS < budget.HeartbeatTTLMS {
+			budget.HeartbeatTTLMS = sub.HeartbeatTTLMS
+		}
+		if strings.TrimSpace(budget.HeartbeatAt) == "" {
+			budget.HeartbeatAt = createdAt.UTC().Format(time.RFC3339Nano)
+		}
+		applied = true
+	}
+	if sub.MaxTurns > 0 {
+		if budget.MaxTurnsPerAttempt <= 0 || sub.MaxTurns < budget.MaxTurnsPerAttempt {
+			budget.MaxTurnsPerAttempt = sub.MaxTurns
+		}
+		applied = true
+	}
+	if applied {
+		budget.Source = BudgetSourceDelegateSubBudget
+		budget.Status = BudgetStatusActive
+	}
+	RefreshEffectiveBudget(budget, startTurn)
+	if !EffectiveBudgetEnabled(budget) {
+		budget.Status = BudgetStatusDisabled
+	}
+	return ValidateEffectiveBudget(budget)
+}
+
 func CloneEffectiveBudget(input *EffectiveBudget) *EffectiveBudget {
 	if input == nil {
 		return nil
@@ -58,11 +123,26 @@ func CloneEffectiveBudget(input *EffectiveBudget) *EffectiveBudget {
 		value := *input.RemainingActiveRuntime
 		clone.RemainingActiveRuntime = &value
 	}
+	if input.RemainingTokens != nil {
+		value := *input.RemainingTokens
+		clone.RemainingTokens = &value
+	}
+	if input.RemainingRequests != nil {
+		value := *input.RemainingRequests
+		clone.RemainingRequests = &value
+	}
 	return &clone
 }
 
 func EffectiveBudgetEnabled(budget *EffectiveBudget) bool {
-	return budget != nil && (budget.MaxTurnsPerAttempt > 0 || budget.MaxActiveRuntimeMS > 0 || strings.TrimSpace(budget.AbsoluteDeadlineAt) != "")
+	return budget != nil && (budget.MaxTurnsPerAttempt > 0 ||
+		budget.MaxActiveRuntimeMS > 0 ||
+		strings.TrimSpace(budget.AbsoluteDeadlineAt) != "" ||
+		budget.MaxTokens > 0 ||
+		budget.MaxRequests > 0 ||
+		budget.MaxLeaseTTLMS > 0 ||
+		strings.TrimSpace(budget.LeaseExpiresAt) != "" ||
+		budget.HeartbeatTTLMS > 0)
 }
 
 func RefreshEffectiveBudget(budget *EffectiveBudget, absoluteTurn int) {
@@ -98,6 +178,26 @@ func RefreshEffectiveBudget(budget *EffectiveBudget, absoluteTurn int) {
 		}
 		budget.RemainingActiveRuntime = &remaining
 	}
+	budget.RemainingTokens = nil
+	budget.OverrunTokens = 0
+	if budget.MaxTokens > 0 {
+		remaining := budget.MaxTokens - budget.UsedTokens
+		if remaining < 0 {
+			budget.OverrunTokens = -remaining
+			remaining = 0
+		}
+		budget.RemainingTokens = &remaining
+	}
+	budget.RemainingRequests = nil
+	budget.OverrunRequests = 0
+	if budget.MaxRequests > 0 {
+		remaining := budget.MaxRequests - budget.UsedRequests
+		if remaining < 0 {
+			budget.OverrunRequests = -remaining
+			remaining = 0
+		}
+		budget.RemainingRequests = &remaining
+	}
 	if !EffectiveBudgetEnabled(budget) {
 		budget.Status = BudgetStatusDisabled
 	} else if budget.Status == "" || budget.Status == BudgetStatusDisabled {
@@ -121,11 +221,43 @@ func AddEffectiveBudgetRuntime(budget *EffectiveBudget, elapsed time.Duration, a
 	RefreshEffectiveBudget(budget, absoluteTurn)
 }
 
+func AddEffectiveBudgetUsage(budget *EffectiveBudget, deltaTokens int64, deltaRequests int, absoluteTurn int, now time.Time) {
+	if budget == nil {
+		return
+	}
+	if deltaTokens > 0 {
+		sumUsed, _ := TokenSum(budget.UsedTokens, deltaTokens)
+		sumTotal, _ := TokenSum(budget.TotalUsedTokens, deltaTokens)
+		budget.UsedTokens = sumUsed
+		budget.TotalUsedTokens = sumTotal
+	}
+	if deltaRequests > 0 {
+		budget.UsedRequests += deltaRequests
+		budget.TotalUsedRequests += deltaRequests
+	}
+	if budget.HeartbeatTTLMS > 0 && !now.IsZero() {
+		budget.HeartbeatAt = now.UTC().Format(time.RFC3339Nano)
+	}
+	RefreshEffectiveBudget(budget, absoluteTurn)
+}
+
 func EffectiveBudgetExceededReason(budget *EffectiveBudget, absoluteTurn int, now time.Time) string {
 	if !EffectiveBudgetEnabled(budget) {
 		return ""
 	}
 	RefreshEffectiveBudget(budget, absoluteTurn)
+	if budget.MaxTokens > 0 && budget.UsedTokens >= budget.MaxTokens {
+		return ChildBudgetTokensExceededReason
+	}
+	if budget.MaxRequests > 0 && budget.UsedRequests >= budget.MaxRequests {
+		return ChildBudgetRequestsExceededReason
+	}
+	if leaseDeadline, ok := EffectiveBudgetLeaseDeadline(budget); ok && !now.Before(leaseDeadline) {
+		return ChildBudgetLeaseExpiredReason
+	}
+	if EffectiveBudgetHeartbeatExpired(budget, now) {
+		return ChildBudgetHeartbeatExpiredReason
+	}
 	if budget.MaxTurnsPerAttempt > 0 && budget.UsedTurns >= budget.MaxTurnsPerAttempt {
 		return ChildBudgetTurnsExceededReason
 	}
@@ -144,6 +276,28 @@ func EffectiveBudgetDeadline(budget *EffectiveBudget) (time.Time, bool) {
 	}
 	deadline, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(budget.AbsoluteDeadlineAt))
 	return deadline, err == nil
+}
+
+func EffectiveBudgetLeaseDeadline(budget *EffectiveBudget) (time.Time, bool) {
+	if budget == nil || strings.TrimSpace(budget.LeaseExpiresAt) == "" {
+		return time.Time{}, false
+	}
+	deadline, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(budget.LeaseExpiresAt))
+	return deadline, err == nil
+}
+
+func EffectiveBudgetHeartbeatExpired(budget *EffectiveBudget, now time.Time) bool {
+	if budget == nil || budget.HeartbeatTTLMS <= 0 || strings.TrimSpace(budget.HeartbeatAt) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	hb, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(budget.HeartbeatAt))
+	if err != nil {
+		return false
+	}
+	return now.Sub(hb) > time.Duration(budget.HeartbeatTTLMS)*time.Millisecond
 }
 
 func ExtendEffectiveBudget(current *EffectiveBudget, extension BudgetExtension, absoluteTurn int, now time.Time) (*EffectiveBudget, error) {
@@ -232,6 +386,18 @@ func IsChildBudgetPauseReason(reason string) bool {
 	}
 }
 
+func IsChildSubBudgetTerminalReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case ChildBudgetTokensExceededReason,
+		ChildBudgetRequestsExceededReason,
+		ChildBudgetLeaseExpiredReason,
+		ChildBudgetHeartbeatExpiredReason:
+		return true
+	default:
+		return false
+	}
+}
+
 func ValidateEffectiveBudget(budget *EffectiveBudget) error {
 	if budget == nil {
 		return nil
@@ -251,9 +417,24 @@ func ValidateEffectiveBudget(budget *EffectiveBudget) error {
 	if budget.MaxTurnsPerAttempt < 0 || budget.MaxActiveRuntimeMS < 0 || budget.Attempt < 1 || budget.AttemptStartTurn < 0 || budget.UsedTurns < 0 || budget.UsedActiveRuntimeMS < 0 || budget.TotalUsedTurns < 0 || budget.TotalActiveRuntimeMS < 0 || budget.ActiveRuntimeCheckpointIntervalMS < 0 || budget.ActiveRuntimeLastRecoveryMS < 0 {
 		return errors.New("effective budget counters and limits must be non-negative and attempt must be positive")
 	}
+	if budget.MaxTokens < 0 || budget.UsedTokens < 0 || budget.TotalUsedTokens < 0 || budget.OverrunTokens < 0 ||
+		budget.MaxRequests < 0 || budget.UsedRequests < 0 || budget.TotalUsedRequests < 0 || budget.OverrunRequests < 0 ||
+		budget.MaxLeaseTTLMS < 0 || budget.HeartbeatTTLMS < 0 {
+		return errors.New("effective budget sub-budget counters and limits must be non-negative")
+	}
 	if strings.TrimSpace(budget.AbsoluteDeadlineAt) != "" {
 		if _, err := time.Parse(time.RFC3339Nano, budget.AbsoluteDeadlineAt); err != nil {
 			return fmt.Errorf("effective budget absolute_deadline_at must be RFC3339Nano: %w", err)
+		}
+	}
+	if strings.TrimSpace(budget.LeaseExpiresAt) != "" {
+		if _, err := time.Parse(time.RFC3339Nano, budget.LeaseExpiresAt); err != nil {
+			return fmt.Errorf("effective budget lease_expires_at must be RFC3339Nano: %w", err)
+		}
+	}
+	if strings.TrimSpace(budget.HeartbeatAt) != "" {
+		if _, err := time.Parse(time.RFC3339Nano, budget.HeartbeatAt); err != nil {
+			return fmt.Errorf("effective budget heartbeat_at must be RFC3339Nano: %w", err)
 		}
 	}
 	if strings.TrimSpace(budget.AttemptStartedAt) != "" {

@@ -963,6 +963,105 @@ func resolveProviderAndModel(cfg *config.Config, parentMeta *session.SessionMeta
 	return providerName, model, providerCfg, nil
 }
 
+func resolveDelegatedProviderAndModel(
+	cfg *config.Config,
+	parentMeta *session.SessionMetadata,
+	providerOverride string,
+	modelOverride string,
+	workerProfile string,
+	agentRole string,
+) (string, string, config.Provider, session.ProviderOptions, error) {
+	trimmedProfile := strings.TrimSpace(workerProfile)
+	if trimmedProfile == "" || strings.EqualFold(trimmedProfile, "default") {
+		explicitProv := normalizeProviderOverride(providerOverride)
+		if cfg != nil && cfg.HasLoadedConfigFile() && explicitProv != "" {
+			if _, ok := cfg.Providers[explicitProv]; !ok {
+				return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("unknown provider: %s", explicitProv)
+			}
+			if cfg.ProviderSource(explicitProv) == config.ProviderSourceBuiltin && (parentMeta == nil || parentMeta.Provider != explicitProv) {
+				return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q is not configured in loaded config", explicitProv)
+			}
+		}
+		pName, mName, pCfg, err := resolveProviderAndModel(cfg, parentMeta, providerOverride, modelOverride, agentRole)
+		return pName, mName, pCfg, session.ProviderOptions{}, err
+	}
+	if cfg == nil {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("cannot resolve worker model profile %q without configuration", trimmedProfile)
+	}
+	explicitProv := normalizeProviderOverride(providerOverride)
+	explicitModel := normalizeModelOverride(modelOverride)
+
+	if profile, ok := cfg.WorkerModelProfile(trimmedProfile); ok {
+		targetProvider := firstNonEmpty(explicitProv, strings.ToLower(strings.TrimSpace(profile.Provider)))
+		if targetProvider == "" {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q must specify a configured provider", trimmedProfile)
+		}
+		if explicitProv != "" && strings.TrimSpace(profile.Provider) != "" && explicitProv != strings.ToLower(strings.TrimSpace(profile.Provider)) {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q does not match worker model profile %q provider %q", explicitProv, trimmedProfile, profile.Provider)
+		}
+		providerCfg, err := cfg.ProviderConfig(targetProvider)
+		if err != nil {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q: %w", trimmedProfile, err)
+		}
+		if cfg.HasLoadedConfigFile() && cfg.ProviderSource(targetProvider) == config.ProviderSourceBuiltin {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q references unconfigured builtin provider %q", trimmedProfile, targetProvider)
+		}
+		configuredModel := firstNonEmpty(strings.TrimSpace(profile.Model), strings.TrimSpace(providerCfg.Model))
+		if configuredModel == "" {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q has no configured model", trimmedProfile)
+		}
+		if explicitModel != "" && explicitModel != configuredModel {
+			return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("model %q does not match worker model profile %q configured model %q", explicitModel, trimmedProfile, configuredModel)
+		}
+		if strings.TrimSpace(profile.APIProvider) != "" {
+			providerCfg.APIProvider = strings.TrimSpace(profile.APIProvider)
+		}
+		if strings.TrimSpace(profile.BaseURL) != "" {
+			providerCfg.BaseURL = strings.TrimSpace(profile.BaseURL)
+		}
+		profileOpts := session.ProviderOptions{
+			APIProvider:        strings.TrimSpace(profile.APIProvider),
+			BaseURL:            strings.TrimSpace(profile.BaseURL),
+			ReasoningEffort:    strings.TrimSpace(profile.ReasoningEffort),
+			OutputConfigEffort: strings.TrimSpace(profile.OutputConfigEffort),
+			MaxOutputTokens:    profile.MaxOutputTokens,
+		}
+		return targetProvider, configuredModel, providerCfg, profileOpts, nil
+	}
+
+	profProvider := trimmedProfile
+	profModel := ""
+	if slash := strings.IndexByte(trimmedProfile, '/'); slash >= 0 {
+		profProvider = trimmedProfile[:slash]
+		profModel = strings.TrimSpace(trimmedProfile[slash+1:])
+	}
+	profProvider = strings.ToLower(strings.TrimSpace(profProvider))
+	if profProvider == "" {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("invalid worker model profile %q", trimmedProfile)
+	}
+	if explicitProv != "" && explicitProv != profProvider {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("provider %q does not match worker model profile %q", explicitProv, trimmedProfile)
+	}
+	providerCfg, ok := cfg.Providers[profProvider]
+	if !ok {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("unknown worker model profile %q", trimmedProfile)
+	}
+	if cfg.HasLoadedConfigFile() && cfg.ProviderSource(profProvider) == config.ProviderSourceBuiltin {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q is not configured in loaded config", trimmedProfile)
+	}
+	configuredModel := strings.TrimSpace(providerCfg.Model)
+	if configuredModel == "" {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model profile %q has no configured model", trimmedProfile)
+	}
+	if profModel != "" && profModel != configuredModel {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("worker model %q is not configured for profile %q (configured: %q)", profModel, profProvider, configuredModel)
+	}
+	if explicitModel != "" && explicitModel != configuredModel {
+		return "", "", config.Provider{}, session.ProviderOptions{}, fmt.Errorf("model %q does not match worker model profile %q configured model %q", explicitModel, trimmedProfile, configuredModel)
+	}
+	return profProvider, configuredModel, providerCfg, session.ProviderOptions{}, nil
+}
+
 func resolvedChildProviderOptions(cfg *config.Config, parentMeta *session.SessionMetadata, providerName, modelName string, providerCfg config.Provider, agentRole, providerOverride string, requested session.ProviderOptions) (session.ProviderOptions, error) {
 	defaults, err := resolvedProviderOptions(providerName, providerCfg, session.ProviderOptions{})
 	if err != nil {

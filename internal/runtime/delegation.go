@@ -23,6 +23,7 @@ type DelegateRequest struct {
 	AgentRole       string
 	Provider        string
 	Model           string
+	WorkerProfile   string
 	Workdir         string
 	SystemOverride  string
 	Background      bool
@@ -31,18 +32,22 @@ type DelegateRequest struct {
 	Mode            string
 	IsolationMode   string
 	IsolationRoot   string
+	SubBudget       *session.ChildSubBudget
+	PlanMode        *session.PlanModeDraft
 }
 
 type DelegateResult struct {
-	SessionID    string   `json:"session_id,omitempty"`
-	QueueJobID   string   `json:"queue_job_id,omitempty"`
-	Status       string   `json:"status,omitempty"`
-	FinalText    string   `json:"final_text,omitempty"`
-	LastError    string   `json:"last_error,omitempty"`
-	Workdir      string   `json:"workdir,omitempty"`
-	VisiblePaths []string `json:"visible_paths,omitempty"`
-	AgentRole    string   `json:"agent_role,omitempty"`
-	ToolProfile  string   `json:"tool_profile,omitempty"`
+	SessionID       string                   `json:"session_id,omitempty"`
+	QueueJobID      string                   `json:"queue_job_id,omitempty"`
+	Status          string                   `json:"status,omitempty"`
+	FinalText       string                   `json:"final_text,omitempty"`
+	LastError       string                   `json:"last_error,omitempty"`
+	Workdir         string                   `json:"workdir,omitempty"`
+	VisiblePaths    []string                 `json:"visible_paths,omitempty"`
+	AgentRole       string                   `json:"agent_role,omitempty"`
+	ToolProfile     string                   `json:"tool_profile,omitempty"`
+	TaskReport      *session.TaskReport      `json:"task_report,omitempty"`
+	EffectiveBudget *session.EffectiveBudget `json:"effective_budget,omitempty"`
 }
 
 type ChildrenResult struct {
@@ -58,6 +63,7 @@ func (r *Runner) Delegate(ctx context.Context, req DelegateRequest) (DelegateRes
 		AgentRole:       req.AgentRole,
 		Provider:        normalizeProviderOverride(req.Provider),
 		Model:           normalizeModelOverride(req.Model),
+		WorkerProfile:   strings.TrimSpace(req.WorkerProfile),
 		Workdir:         req.Workdir,
 		SystemOverride:  req.SystemOverride,
 		Background:      req.Background,
@@ -66,17 +72,21 @@ func (r *Runner) Delegate(ctx context.Context, req DelegateRequest) (DelegateRes
 		Mode:            req.Mode,
 		IsolationMode:   req.IsolationMode,
 		IsolationRoot:   req.IsolationRoot,
+		SubBudget:       req.SubBudget,
+		PlanMode:        req.PlanMode,
 	})
 	return DelegateResult{
-		SessionID:    result.SessionID,
-		QueueJobID:   result.QueueJobID,
-		Status:       result.Status,
-		FinalText:    result.FinalText,
-		LastError:    result.LastError,
-		Workdir:      result.Workdir,
-		VisiblePaths: append([]string(nil), result.VisiblePaths...),
-		AgentRole:    result.AgentRole,
-		ToolProfile:  result.ToolProfile,
+		SessionID:       result.SessionID,
+		QueueJobID:      result.QueueJobID,
+		Status:          result.Status,
+		FinalText:       result.FinalText,
+		LastError:       result.LastError,
+		Workdir:         result.Workdir,
+		VisiblePaths:    append([]string(nil), result.VisiblePaths...),
+		AgentRole:       result.AgentRole,
+		ToolProfile:     result.ToolProfile,
+		TaskReport:      session.CloneTaskReport(result.TaskReport),
+		EffectiveBudget: session.CloneEffectiveBudget(result.EffectiveBudget),
 	}, err
 }
 
@@ -122,11 +132,15 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 	if err != nil {
 		return tools.AgentSpawnResult{}, err
 	}
-	providerName, modelName, providerCfg, err := resolveProviderAndModel(r.cfg, &parentMeta, req.Provider, req.Model, req.AgentRole)
+	providerOverrideForOpts := req.Provider
+	if strings.TrimSpace(req.WorkerProfile) != "" && !strings.EqualFold(strings.TrimSpace(req.WorkerProfile), "default") {
+		providerOverrideForOpts = req.WorkerProfile
+	}
+	providerName, modelName, providerCfg, profileOpts, err := resolveDelegatedProviderAndModel(r.cfg, &parentMeta, req.Provider, req.Model, req.WorkerProfile, req.AgentRole)
 	if err != nil {
 		return tools.AgentSpawnResult{}, WrapConfigError(err)
 	}
-	providerOptions, err := resolvedChildProviderOptions(r.cfg, &parentMeta, providerName, modelName, providerCfg, req.AgentRole, req.Provider, session.ProviderOptions{})
+	providerOptions, err := resolvedChildProviderOptions(r.cfg, &parentMeta, providerName, modelName, providerCfg, req.AgentRole, providerOverrideForOpts, profileOpts)
 	if err != nil {
 		return tools.AgentSpawnResult{}, err
 	}
@@ -139,6 +153,7 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 			ToolProfile:     toolProfile,
 			Provider:        providerName,
 			Model:           modelName,
+			WorkerProfile:   req.WorkerProfile,
 			ProviderOptions: providerOptions,
 			Workdir:         workdir,
 			SystemOverride:  req.SystemOverride,
@@ -147,17 +162,24 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 			ResumeParent:    req.ResumeParent,
 			IsolationMode:   isolationMode,
 			IsolationRoot:   req.IsolationRoot,
+			SubBudget:       req.SubBudget,
 		})
 		if err != nil {
 			return tools.AgentSpawnResult{}, err
 		}
 		return tools.AgentSpawnResult{
-			QueueJobID:  job.ID,
-			Status:      job.Status,
-			Workdir:     job.RequestedWorkdir,
-			AgentRole:   job.AgentRole,
-			ToolProfile: job.ToolProfile,
+			QueueJobID:      job.ID,
+			Status:          job.Status,
+			Workdir:         job.RequestedWorkdir,
+			AgentRole:       job.AgentRole,
+			ToolProfile:     job.ToolProfile,
+			EffectiveBudget: session.CloneEffectiveBudget(job.EffectiveBudget),
 		}, nil
+	}
+	createdAt := time.Now().UTC()
+	childBudget, err := buildValidatedChildEffectiveBudget(r.store, r.cfg, &parentMeta, req.SubBudget, createdAt)
+	if err != nil {
+		return tools.AgentSpawnResult{}, err
 	}
 	childSessionID := session.NewSessionID()
 	rootSessionID := strings.TrimSpace(parentMeta.RootSessionID)
@@ -172,6 +194,7 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 	if !acquired {
 		return tools.AgentSpawnResult{}, fmt.Errorf("max active children reached: %d", limit)
 	}
+	_ = reserveParentChildSubBudget(r.store, parentMeta.ID, childBudget)
 	childRunner := NewRunner(r.cfg)
 	childRunner.SetRunLifecycleHooks(r.lifecycleHooksSnapshot())
 	result, err := childRunner.Start(ctx, StartRequest{
@@ -184,12 +207,14 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 		Workdir:                 workdir,
 		Mode:                    mode,
 		SystemOverride:          req.SystemOverride,
+		PlanMode:                req.PlanMode,
 		ParentSessionID:         req.ParentSessionID,
 		AgentName:               req.AgentName,
 		AgentRole:               req.AgentRole,
 		ToolProfile:             toolProfile,
 		IsolationMode:           isolationMode,
 		IsolationRoot:           req.IsolationRoot,
+		EffectiveBudget:         childBudget,
 	})
 	if releaseErr := r.store.ReleaseDirectChildSlot(childSessionID); releaseErr != nil {
 		err = errors.Join(err, fmt.Errorf("release active child slot for %s: %w", childSessionID, releaseErr))
@@ -207,10 +232,13 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 	coordinationStatus := result.Status
 	var handoffErr error
 	if result.SessionID != "" {
+		var loadedChildMeta session.SessionMetadata
 		if meta, loadErr := childRunner.store.LoadMetadata(result.SessionID); loadErr == nil {
+			loadedChildMeta = meta
 			out.Workdir = meta.Workdir
 			out.AgentRole = meta.AgentRole
 			out.ToolProfile = meta.ToolProfile
+			out.EffectiveBudget = session.CloneEffectiveBudget(meta.EffectiveBudget)
 			if meta.Isolation != nil && strings.TrimSpace(meta.Isolation.Mode) != "" {
 				effectiveIsolationMode = meta.Isolation.Mode
 			}
@@ -231,6 +259,18 @@ func (r *Runner) SpawnAgent(ctx context.Context, req tools.AgentSpawnRequest) (t
 				handoffErr = fmt.Errorf("load child session messages.jsonl for delegate handoff %s: %w", result.SessionID, loadErr)
 			}
 		}
+		if handoffErr == nil {
+			if childState, stateErr := childRunner.store.LoadState(result.SessionID); stateErr == nil {
+				report, reportErr := buildAndPersistChildTaskReport(childRunner.store, loadedChildMeta, childState, req.Prompt, out.FinalText, nil, out.VisiblePaths)
+				if reportErr == nil && report != nil {
+					out.TaskReport = session.CloneTaskReport(report)
+					out.FinalText = report.FinalReply
+				}
+			}
+		}
+		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, loadedChildMeta.EffectiveBudget, true)
+	} else {
+		_ = settleParentChildSubBudgetSpend(r.store, parentMeta.ID, childBudget, true)
 	}
 	if handoffErr != nil {
 		coordinationStatus = session.StatusFailed
@@ -336,18 +376,27 @@ func (r *Runner) AgentStatus(_ context.Context, req tools.AgentStatusRequest) (t
 		if strings.TrimSpace(job.ParentSessionID) != parentSessionID {
 			return tools.AgentStatusResult{}, fmt.Errorf("queue job %s is not linked to parent session %s", job.ID, parentSessionID)
 		}
+		report := session.CloneTaskReport(job.TaskReport)
+		if report == nil && strings.TrimSpace(job.SessionID) != "" {
+			report, _ = r.store.LoadTaskReportOptional(job.SessionID)
+		}
+		finalText := job.FinalText
+		if report != nil && strings.TrimSpace(report.FinalReply) != "" {
+			finalText = report.FinalReply
+		}
 		return tools.AgentStatusResult{
 			QueueJobID:      job.ID,
 			Status:          job.Status,
 			SessionID:       job.SessionID,
 			SessionStatus:   job.SessionStatus,
-			FinalText:       job.FinalText,
+			FinalText:       finalText,
 			StopReason:      job.StopReason,
 			LastError:       job.LastError,
 			Workdir:         firstNonEmpty(job.EffectiveWorkdir, job.RequestedWorkdir),
 			AgentName:       job.AgentName,
 			AgentRole:       job.AgentRole,
 			ToolProfile:     job.ToolProfile,
+			TaskReport:      report,
 			EffectiveBudget: session.CloneEffectiveBudget(job.EffectiveBudget),
 		}, nil
 	}
@@ -366,17 +415,23 @@ func (r *Runner) AgentStatus(_ context.Context, req tools.AgentStatusRequest) (t
 	if err != nil {
 		return tools.AgentStatusResult{}, err
 	}
+	report, _ := r.store.LoadTaskReportOptional(meta.ID)
+	finalText := state.LastAssistantExcerpt
+	if report != nil && strings.TrimSpace(report.FinalReply) != "" {
+		finalText = report.FinalReply
+	}
 	return tools.AgentStatusResult{
 		SessionID:       meta.ID,
 		Status:          state.Status,
 		SessionStatus:   state.Status,
-		FinalText:       state.LastAssistantExcerpt,
+		FinalText:       finalText,
 		StopReason:      state.PauseReason,
 		LastError:       state.LastError,
 		Workdir:         meta.Workdir,
 		AgentName:       meta.AgentName,
 		AgentRole:       meta.AgentRole,
 		ToolProfile:     meta.ToolProfile,
+		TaskReport:      report,
 		EffectiveBudget: session.CloneEffectiveBudget(meta.EffectiveBudget),
 	}, nil
 }
@@ -1073,6 +1128,12 @@ func (r *Runner) releasePromptedChildRunSlot(childSessionID string, previousJob 
 
 func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous session.QueueJob, result RunResult) error {
 	meta, metaErr := r.store.LoadMetadata(result.SessionID)
+	var report *session.TaskReport
+	if metaErr == nil {
+		if childState, stateErr := r.store.LoadState(result.SessionID); stateErr == nil {
+			report, _ = buildAndPersistChildTaskReport(r.store, meta, childState, previous.Prompt, result.FinalText, nil, previous.VisiblePaths)
+		}
+	}
 	job, err := r.store.UpdateQueueJobAfterExecution(previous.ID, session.QueueExecutionSettlement, func(current *session.QueueJob) {
 		job := current
 		job.SessionID = result.SessionID
@@ -1104,6 +1165,10 @@ func (r *Runner) reconcilePromptedChildJob(parentSessionID string, previous sess
 		if metaErr == nil {
 			job.EffectiveWorkdir = meta.Workdir
 			job.EffectiveBudget = session.CloneEffectiveBudget(meta.EffectiveBudget)
+		}
+		if report != nil {
+			job.TaskReport = session.CloneTaskReport(report)
+			job.FinalText = report.FinalReply
 		}
 	})
 	if err != nil {
@@ -1207,6 +1272,7 @@ type QueueSubmitRequest struct {
 	ToolProfile     string
 	Provider        string
 	Model           string
+	WorkerProfile   string
 	ProviderOptions session.ProviderOptions
 	Workdir         string
 	SystemOverride  string
@@ -1215,6 +1281,7 @@ type QueueSubmitRequest struct {
 	ResumeParent    bool
 	IsolationMode   string
 	IsolationRoot   string
+	SubBudget       *session.ChildSubBudget
 }
 
 func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session.QueueJob, error) {
@@ -1267,15 +1334,24 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 	if err != nil {
 		return session.QueueJob{}, err
 	}
-	providerName, modelName, providerCfg, err := resolveProviderAndModel(r.cfg, parentMeta, req.Provider, req.Model, req.AgentRole)
+	providerOverrideForOpts := req.Provider
+	if strings.TrimSpace(req.WorkerProfile) != "" && !strings.EqualFold(strings.TrimSpace(req.WorkerProfile), "default") {
+		providerOverrideForOpts = req.WorkerProfile
+	}
+	providerName, modelName, providerCfg, profileOpts, err := resolveDelegatedProviderAndModel(r.cfg, parentMeta, req.Provider, req.Model, req.WorkerProfile, req.AgentRole)
 	if err != nil {
 		return session.QueueJob{}, WrapConfigError(err)
 	}
-	providerOptions, err := resolvedChildProviderOptions(r.cfg, parentMeta, providerName, modelName, providerCfg, req.AgentRole, req.Provider, req.ProviderOptions)
+	requestedOpts := mergeProviderOptions(profileOpts, req.ProviderOptions)
+	providerOptions, err := resolvedChildProviderOptions(r.cfg, parentMeta, providerName, modelName, providerCfg, req.AgentRole, providerOverrideForOpts, requestedOpts)
 	if err != nil {
 		return session.QueueJob{}, err
 	}
 	createdAt := time.Now().UTC()
+	effectiveBudget, err := buildValidatedChildEffectiveBudget(r.store, r.cfg, parentMeta, req.SubBudget, createdAt)
+	if err != nil {
+		return session.QueueJob{}, err
+	}
 	job := session.QueueJob{
 		SchemaVersion:    1,
 		ID:               session.NewQueueJobID(),
@@ -1299,7 +1375,7 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 		ResumeParent:     req.ResumeParent,
 		IsolationMode:    isolationMode,
 		IsolationRoot:    req.IsolationRoot,
-		EffectiveBudget:  newEffectiveChildBudget(r.cfg, session.BudgetSourceRuntimeChild, 0, createdAt),
+		EffectiveBudget:  effectiveBudget,
 	}
 	if err := r.store.EnqueueJob(job); err != nil {
 		return session.QueueJob{}, err
@@ -1340,6 +1416,7 @@ func (r *Runner) QueueSubmit(_ context.Context, req QueueSubmitRequest) (session
 			}
 			return session.QueueJob{}, err
 		}
+		_ = reserveParentChildSubBudget(r.store, job.ParentSessionID, job.EffectiveBudget)
 		_ = writeSessionSummary(r.store, job.ParentSessionID)
 		_ = writeLongRunCheckpoint(r.store, job.ParentSessionID)
 	}
@@ -1442,7 +1519,9 @@ func (r *Runner) ProcessNextJob(ctx context.Context) (session.QueueJob, bool, er
 	queueReconcileErr := runErr != nil && result.SessionID != "" && result.Status != "" && isLinkedQueueJobReconcileError(runErr)
 	var handoffErr error
 	if result.SessionID != "" {
+		var loadedChildMeta session.SessionMetadata
 		if meta, err := childRunner.store.LoadMetadata(result.SessionID); err == nil {
+			loadedChildMeta = meta
 			job.EffectiveWorkdir = meta.Workdir
 			job.EffectiveBudget = session.CloneEffectiveBudget(meta.EffectiveBudget)
 			job.ToolProfile = meta.ToolProfile
@@ -1462,6 +1541,15 @@ func (r *Runner) ProcessNextJob(ctx context.Context) (session.QueueJob, bool, er
 				}
 			} else {
 				handoffErr = fmt.Errorf("load child session messages.jsonl for queue job %s: %w", job.ID, err)
+			}
+		}
+		if handoffErr == nil {
+			if childState, stateErr := childRunner.store.LoadState(result.SessionID); stateErr == nil {
+				report, reportErr := buildAndPersistChildTaskReport(childRunner.store, loadedChildMeta, childState, job.Prompt, job.FinalText, nil, job.VisiblePaths)
+				if reportErr == nil && report != nil {
+					job.TaskReport = session.CloneTaskReport(report)
+					job.FinalText = report.FinalReply
+				}
 			}
 		}
 	}
@@ -1505,6 +1593,9 @@ func (r *Runner) ProcessNextJob(ctx context.Context) (session.QueueJob, bool, er
 		return job, true, err
 	}
 	if job.ParentSessionID != "" {
+		if isTerminalQueueStatus(job.Status) {
+			_ = settleParentChildSubBudgetSpend(r.store, job.ParentSessionID, job.EffectiveBudget, true)
+		}
 		var terminalCoordinationSnapshot session.ParentCoordinationSnapshot
 		var restoreTerminalCoordination bool
 		if isTerminalQueueStatus(job.Status) {

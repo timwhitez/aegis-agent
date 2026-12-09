@@ -119,7 +119,7 @@ API mutation 必须满足：
 
 ## 前端与后端的权威关系
 
-前端 store 保存路由、加载状态、draft、relay 状态和当前视图；session/status/messages/Goal/Plan/Files/Skills/Settings 的最终值来自 API。页面刷新、切换 session、断线和 service 重启都必须能重新读取事实。
+前端 store 保存路由、加载状态、draft、relay 状态和当前视图；session/status/messages/Goal/Plan/Files/Skills/Settings 以及子会话 `effective_budget`（含 token/request/lease 子预算）、`task_report` 交接报告和 `parent_coordination` 投递水位事实的最终值全部来自同一本地持久化文件的 API 读取。页面刷新、切换 session、断线和 service 重启都必须能重新读取事实。
 
 服务端错误使用稳定 code、message、action 和恢复提示；前端显示原始错误中的路径、ID 和模型输出时保持 `translate=no`。不把错误 toast 或 optimistic state 当作成功事实。
 

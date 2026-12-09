@@ -288,6 +288,7 @@ type SessionDetailResponse struct {
 	ProviderAttempts        []session.ProviderAttempt        `json:"provider_attempts,omitempty"`
 	LongRunCheckpoint       *session.LongRunCheckpoint       `json:"longrun_checkpoint,omitempty"`
 	ParentCoordination      *session.ParentCoordination      `json:"parent_coordination,omitempty"`
+	TaskReport              *session.TaskReport              `json:"task_report,omitempty"`
 	TaskBoard               session.TaskBoard                `json:"task_board"`
 	Children                ChildrenResponse                 `json:"children"`
 	BackgroundNotifications []session.BackgroundNotification `json:"background_notifications"`
@@ -1656,6 +1657,10 @@ func (s *Service) sessionDetail(sessionID string, limit int) (SessionDetailRespo
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return SessionDetailResponse{}, fmt.Errorf("load parent-coordination.json: %w", err)
 	}
+	taskReportPtr, err := s.store.LoadTaskReportOptional(sessionID)
+	if err != nil {
+		return SessionDetailResponse{}, fmt.Errorf("load task-report.json: %w", err)
+	}
 	approval, err := s.store.LoadApprovalSnapshot(sessionID)
 	if err != nil {
 		return SessionDetailResponse{}, err
@@ -1711,6 +1716,7 @@ func (s *Service) sessionDetail(sessionID string, limit int) (SessionDetailRespo
 		ProviderAttempts:        providerAttempts,
 		LongRunCheckpoint:       checkpointPtr,
 		ParentCoordination:      parentCoordinationPtr,
+		TaskReport:              taskReportPtr,
 		TaskBoard:               session.BuildTaskBoard(todo, tasks),
 		Children:                children,
 		BackgroundNotifications: background,

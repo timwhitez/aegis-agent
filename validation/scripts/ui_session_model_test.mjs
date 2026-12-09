@@ -789,6 +789,40 @@ test('budget summary exposes attempt usage remaining deadline and reason', () =>
   ]);
   assert.deepEqual(M.effectiveBudgetSummary({ status: 'disabled' }).parts, [{ key: 'budget.offSnapshotted' }]);
   assert.deepEqual(M.effectiveBudgetSummary({ status: 'active' }).parts, [{ key: 'budgetStatus.active', params: { fallback: 'Active' } }]);
+  const subSummary = M.effectiveBudgetSummary({
+    status: 'exhausted',
+    attempt: 1,
+    max_tokens: 2000,
+    used_tokens: 2000,
+    remaining_tokens: 0,
+    max_requests: 4,
+    used_requests: 3,
+    remaining_requests: 1,
+    lease_expires_at: '2026-12-09T12:00:00Z',
+    last_reason: 'child_budget_tokens_exceeded',
+    source: 'delegate.sub_budget',
+  });
+  assert.ok(subSummary.parts.some((p) => p.key === 'budget.tokens' && p.params.limit === 2000));
+  assert.ok(subSummary.parts.some((p) => p.key === 'budget.requests' && p.params.remaining === 1));
+  assert.ok(subSummary.parts.some((p) => p.key === 'budget.lease'));
+  const rowWithReport = M.subAgentRowView({
+    session: {
+      id: 'child_handoff',
+      status: 'completed',
+      task_report: {
+        task_id: 'child_handoff',
+        status: 'completed',
+        final_reply: 'bounded handoff reply',
+        reply_truncated: true,
+        original_reply_tokens: 6400,
+        transcript_pointer: 'sessions/child_handoff/messages.jsonl',
+        touched_workspace_paths: ['docs/out.md'],
+      },
+    },
+  });
+  assert.equal(rowWithReport.taskReport.replyTruncated, true);
+  assert.equal(rowWithReport.taskReport.transcriptPointer, 'sessions/child_handoff/messages.jsonl');
+  assert.deepEqual(rowWithReport.visiblePaths, ['docs/out.md']);
 });
 
 test('cancelled queue outcomes and notification parent actions', () => {

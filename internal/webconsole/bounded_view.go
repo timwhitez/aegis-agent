@@ -55,6 +55,10 @@ func webSafeSessionDetailResponse(resp SessionDetailResponse) SessionDetailRespo
 		checkpoint := webSafeLongRunCheckpoint(*resp.LongRunCheckpoint)
 		resp.LongRunCheckpoint = &checkpoint
 	}
+	if resp.TaskReport != nil {
+		report := webSafeTaskReport(*resp.TaskReport)
+		resp.TaskReport = &report
+	}
 	resp.Children.Sessions = webSafeSessionSummaries(resp.Children.Sessions)
 	resp.Children.Jobs = webSafeQueueJobs(resp.Children.Jobs)
 	resp.BackgroundNotifications = webSafeBackgroundNotifications(resp.BackgroundNotifications)
@@ -130,10 +134,36 @@ func webSafeSessionSummaries(items []session.SessionSummary) []session.SessionSu
 	return out
 }
 
+func webSafeTaskReport(report session.TaskReport) session.TaskReport {
+	out := *session.CloneTaskReport(&report)
+	out.OriginalGoal = truncateWebString(out.OriginalGoal, webSummaryTextMaxBytes)
+	out.FinalReply = truncateWebString(out.FinalReply, webMessageTextMaxBytes)
+	out.HeadExcerpt = truncateWebString(out.HeadExcerpt, webTimelineTextMaxBytes)
+	out.TailExcerpt = truncateWebString(out.TailExcerpt, webTimelineTextMaxBytes)
+	out.TranscriptPointer = truncateWebString(out.TranscriptPointer, webSummaryTextMaxBytes)
+	out.TouchedWorkspacePaths = truncateStringSlice(out.TouchedWorkspacePaths, webSummaryTextMaxBytes)
+	if len(out.CriteriaChecklist) > webSafeMaxArrayItems {
+		out.CriteriaChecklist = append([]session.TaskReportCriterion(nil), out.CriteriaChecklist[:webSafeMaxArrayItems]...)
+	}
+	for i := range out.CriteriaChecklist {
+		out.CriteriaChecklist[i].Text = truncateWebString(out.CriteriaChecklist[i].Text, webSummaryTextMaxBytes)
+	}
+	if out.Blocker != nil {
+		out.Blocker.Reason = truncateWebString(out.Blocker.Reason, webSummaryTextMaxBytes)
+		out.Blocker.ResumeCondition = truncateWebString(out.Blocker.ResumeCondition, webSummaryTextMaxBytes)
+		out.Blocker.Details = truncateStringSlice(out.Blocker.Details, webSummaryTextMaxBytes)
+	}
+	return out
+}
+
 func webSafeSessionSummary(item session.SessionSummary) session.SessionSummary {
 	item.LastError = truncateWebString(item.LastError, webSummaryTextMaxBytes)
 	item.GoalObjective = truncateWebString(item.GoalObjective, webSummaryTextMaxBytes)
 	item.PlanModeSummary = truncateWebString(item.PlanModeSummary, webSummaryTextMaxBytes)
+	if item.TaskReport != nil {
+		report := webSafeTaskReport(*item.TaskReport)
+		item.TaskReport = &report
+	}
 	return item
 }
 
@@ -153,6 +183,10 @@ func webSafeQueueJob(item session.QueueJob) session.QueueJob {
 	item.SystemOverride = truncateWebString(item.SystemOverride, webSummaryTextMaxBytes)
 	item.LastError = truncateWebString(item.LastError, webSummaryTextMaxBytes)
 	item.FinalText = truncateWebString(item.FinalText, webSummaryTextMaxBytes)
+	if item.TaskReport != nil {
+		report := webSafeTaskReport(*item.TaskReport)
+		item.TaskReport = &report
+	}
 	return item
 }
 
@@ -164,6 +198,10 @@ func webSafeBackgroundNotifications(items []session.BackgroundNotification) []se
 	for i, item := range items {
 		item.FinalText = truncateWebString(item.FinalText, webSummaryTextMaxBytes)
 		item.LastError = truncateWebString(item.LastError, webSummaryTextMaxBytes)
+		if item.TaskReport != nil {
+			report := webSafeTaskReport(*item.TaskReport)
+			item.TaskReport = &report
+		}
 		out[i] = item
 	}
 	return out

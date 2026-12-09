@@ -4,7 +4,7 @@ import {
   activeHandleView, badgeTone, budgetInspector, checkpointView, contextLoadPlan, contextReportView, goalActions, goalCoverage, goalHistory,
   goalItemTitle, goalLinkedFacts, hasAgents, hasPlanMode, hasTasks, parentCoordinationView, pendingSteers, planHistory,
   providerAttemptStats, providerFailureClass, providerOptionRows, recentProviderAttempts, relatedSessions, requiredArtifactRows,
-  resolveInspectorTab, visibleInspectorTabs, withMessages,
+  resolveInspectorTab, taskReportView, visibleInspectorTabs, withMessages,
 } from '../../internal/webconsole/ui/src/features/inspector/inspector-model.js';
 import { INSPECTOR_TABS } from '../../internal/webconsole/ui/src/state/prefs.js';
 
@@ -154,6 +154,54 @@ test('child budget inspector derives limit / used / remaining', () => {
   assert.equal(budgetInspector({ status: 'active', max_turns_per_attempt: 4, used_turns: 1, remaining_turns: 0 }).turns.remaining, 0);
   assert.equal(budgetInspector({ status: 'disabled' }).disabled, true);
   assert.equal(budgetInspector({ status: 'active', last_reason: 'a' }, 'manual_stop').lastReason, 'manual_stop');
+  const sub = budgetInspector({
+    status: 'exhausted',
+    source: 'delegate.sub_budget',
+    max_tokens: 4000,
+    used_tokens: 4250,
+    remaining_tokens: 0,
+    overrun_tokens: 250,
+    max_requests: 3,
+    used_requests: 2,
+    lease_expires_at: '2026-12-09T12:00:00Z',
+    last_reason: 'child_budget_tokens_exceeded',
+  });
+  assert.deepEqual(sub.tokens, { limit: 4000, used: 4250, remaining: 0, overrun: 250 });
+  assert.deepEqual(sub.requests, { limit: 3, used: 2, remaining: 1, overrun: 0 });
+  assert.equal(sub.leaseExpiresAt, '2026-12-09T12:00:00Z');
+  const coord = parentCoordinationView({
+    parent_coordination: {
+      parent_session_id: 'p1',
+      unresolved_child_sessions: ['c1'],
+      waiting_approval_child_sessions: ['c1'],
+      delivery_watermark_seq: 7,
+      parked: true,
+    },
+  });
+  assert.deepEqual(coord.counts.waitingApproval, [1, 0]);
+  assert.equal(coord.deliveryWatermarkSeq, 7);
+  const handoff = taskReportView({
+    task_report: {
+      task_id: 'job_1',
+      session_id: 'child_1',
+      status: 'failed',
+      original_goal: 'Audit provider module',
+      final_reply: 'bounded preview',
+      reply_truncated: true,
+      original_reply_tokens: 9200,
+      transcript_pointer: 'sessions/child_1/messages.jsonl',
+      touched_workspace_paths: ['reports/audit.md'],
+      criteria_checklist: [{ id: 'c1', text: 'Write report', status: 'completed' }, { id: 'c2', text: 'Run tests', status: 'pending' }],
+      blocker: { code: 'child_budget_tokens_exceeded', reason: 'Token sub-budget reached', abandonment: true },
+    },
+  });
+  assert.equal(handoff.taskId, 'job_1');
+  assert.equal(handoff.replyTruncated, true);
+  assert.equal(handoff.originalTokens, 9200);
+  assert.equal(handoff.transcriptPointer, 'sessions/child_1/messages.jsonl');
+  assert.equal(handoff.criteriaDone, 1);
+  assert.equal(handoff.criteriaTotal, 2);
+  assert.equal(handoff.blocker.code, 'child_budget_tokens_exceeded');
 });
 
 test('required artifacts map presence and validation to a state', () => {

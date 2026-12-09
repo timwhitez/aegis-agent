@@ -32,11 +32,14 @@ const (
 	QueueStopReasonParentStop = "parent_stop"
 	QueueStopReasonAgentStop  = "agent_stop"
 	QueueStopReasonCancelled  = "cancelled"
+	QueueStopReasonHumanWait  = "awaiting_human_input"
+	QueueStopReasonSubBudget  = "child_sub_budget_exhausted"
 
 	BackgroundNotificationPending  = "pending"
 	BackgroundNotificationAccepted = "accepted"
 
 	BackgroundSourceQueue                = "queue"
+	BackgroundSourceChildSession         = "child_session"
 	BackgroundSourceCoordinationDeadlock = "coordination_deadlock"
 
 	ToolProfileDefault          = "default"
@@ -92,6 +95,7 @@ type ProviderOptions struct {
 const (
 	BudgetPolicyVersion           = 1
 	BudgetSourceRuntimeChild      = "runtime.child_budget"
+	BudgetSourceDelegateSubBudget = "delegate.sub_budget"
 	BudgetSourceLegacyResume      = "legacy_resume_runtime_config"
 	BudgetTurnScopePerAttempt     = "per_attempt"
 	BudgetTimeScopeActiveRuntime  = "active_runtime"
@@ -116,17 +120,31 @@ type EffectiveBudget struct {
 	MaxTurnsPerAttempt                int    `json:"max_turns_per_attempt,omitempty"`
 	MaxActiveRuntimeMS                int64  `json:"max_active_runtime_ms,omitempty"`
 	AbsoluteDeadlineAt                string `json:"absolute_deadline_at,omitempty"`
+	MaxTokens                         int64  `json:"max_tokens,omitempty"`
+	MaxRequests                       int    `json:"max_requests,omitempty"`
+	MaxLeaseTTLMS                     int64  `json:"max_lease_ttl_ms,omitempty"`
+	LeaseExpiresAt                    string `json:"lease_expires_at,omitempty"`
+	HeartbeatTTLMS                    int64  `json:"heartbeat_ttl_ms,omitempty"`
+	HeartbeatAt                       string `json:"heartbeat_at,omitempty"`
 	Attempt                           int    `json:"attempt"`
 	AttemptStartTurn                  int    `json:"attempt_start_turn"`
 	AttemptStartedAt                  string `json:"attempt_started_at,omitempty"`
 	UsedTurns                         int    `json:"used_turns"`
 	UsedActiveRuntimeMS               int64  `json:"used_active_runtime_ms"`
+	UsedTokens                        int64  `json:"used_tokens,omitempty"`
+	UsedRequests                      int    `json:"used_requests,omitempty"`
 	TotalUsedTurns                    int    `json:"total_used_turns"`
 	TotalActiveRuntimeMS              int64  `json:"total_active_runtime_ms"`
+	TotalUsedTokens                   int64  `json:"total_used_tokens,omitempty"`
+	TotalUsedRequests                 int    `json:"total_used_requests,omitempty"`
 	RemainingTurns                    *int   `json:"remaining_turns,omitempty"`
 	RemainingActiveRuntime            *int64 `json:"remaining_active_runtime_ms,omitempty"`
+	RemainingTokens                   *int64 `json:"remaining_tokens,omitempty"`
+	RemainingRequests                 *int   `json:"remaining_requests,omitempty"`
 	OverrunTurns                      int    `json:"overrun_turns,omitempty"`
 	OverrunActiveRuntimeMS            int64  `json:"overrun_active_runtime_ms,omitempty"`
+	OverrunTokens                     int64  `json:"overrun_tokens,omitempty"`
+	OverrunRequests                   int    `json:"overrun_requests,omitempty"`
 	ActiveRuntimeCheckpointIntervalMS int64  `json:"active_runtime_checkpoint_interval_ms,omitempty"`
 	ActiveRuntimeCheckpointAt         string `json:"active_runtime_checkpoint_at,omitempty"`
 	ActiveRuntimeLeaseOpen            bool   `json:"active_runtime_lease_open,omitempty"`
@@ -136,6 +154,14 @@ type EffectiveBudget struct {
 	Status                            string `json:"status"`
 	LastReason                        string `json:"last_reason,omitempty"`
 	UpdatedAt                         string `json:"updated_at"`
+}
+
+type ChildSubBudget struct {
+	MaxTokens      int64 `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
+	MaxRequests    int   `json:"max_requests,omitempty" yaml:"max_requests,omitempty"`
+	LeaseTTLSec    int   `json:"lease_ttl_sec,omitempty" yaml:"lease_ttl_sec,omitempty"`
+	HeartbeatTTLMS int64 `json:"heartbeat_ttl_ms,omitempty" yaml:"heartbeat_ttl_ms,omitempty"`
+	MaxTurns       int   `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 }
 
 type BudgetExtension struct {
@@ -316,19 +342,29 @@ type ProcessOwnerClue struct {
 }
 
 type ParentCoordination struct {
-	SchemaVersion           int      `json:"schema_version"`
-	ParentSessionID         string   `json:"parent_session_id"`
-	WaitMode                string   `json:"wait_mode"`
-	UnresolvedChildSessions []string `json:"unresolved_child_sessions,omitempty"`
-	UnresolvedQueueJobs     []string `json:"unresolved_queue_jobs,omitempty"`
-	CompletedChildSessions  []string `json:"completed_child_sessions,omitempty"`
-	CompletedQueueJobs      []string `json:"completed_queue_jobs,omitempty"`
-	FailedChildSessions     []string `json:"failed_child_sessions,omitempty"`
-	FailedQueueJobs         []string `json:"failed_queue_jobs,omitempty"`
-	CancelledChildSessions  []string `json:"cancelled_child_sessions,omitempty"`
-	CancelledQueueJobs      []string `json:"cancelled_queue_jobs,omitempty"`
-	Parked                  bool     `json:"parked,omitempty"`
-	UpdatedAt               string   `json:"updated_at"`
+	SchemaVersion                int      `json:"schema_version"`
+	ParentSessionID              string   `json:"parent_session_id"`
+	WaitMode                     string   `json:"wait_mode"`
+	UnresolvedChildSessions      []string `json:"unresolved_child_sessions,omitempty"`
+	UnresolvedQueueJobs          []string `json:"unresolved_queue_jobs,omitempty"`
+	WaitingApprovalChildSessions []string `json:"waiting_approval_child_sessions,omitempty"`
+	WaitingApprovalQueueJobs     []string `json:"waiting_approval_queue_jobs,omitempty"`
+	CompletedChildSessions       []string `json:"completed_child_sessions,omitempty"`
+	CompletedQueueJobs           []string `json:"completed_queue_jobs,omitempty"`
+	FailedChildSessions          []string `json:"failed_child_sessions,omitempty"`
+	FailedQueueJobs              []string `json:"failed_queue_jobs,omitempty"`
+	CancelledChildSessions       []string `json:"cancelled_child_sessions,omitempty"`
+	CancelledQueueJobs           []string `json:"cancelled_queue_jobs,omitempty"`
+	DeliveryWatermarkSeq         int64    `json:"delivery_watermark_seq,omitempty"`
+	NextReportSeq                int64    `json:"next_report_seq,omitempty"`
+	LastDeliveredAt              string   `json:"last_delivered_at,omitempty"`
+	DeliveredReportKeys          []string `json:"delivered_report_keys,omitempty"`
+	AllocatedChildTokens         int64    `json:"allocated_child_tokens,omitempty"`
+	ConsumedChildTokens          int64    `json:"consumed_child_tokens,omitempty"`
+	AllocatedChildRequests       int      `json:"allocated_child_requests,omitempty"`
+	ConsumedChildRequests        int      `json:"consumed_child_requests,omitempty"`
+	Parked                       bool     `json:"parked,omitempty"`
+	UpdatedAt                    string   `json:"updated_at"`
 }
 
 type ParentCoordinationSnapshot struct {
@@ -471,6 +507,10 @@ type BackgroundNotification struct {
 	LastError        string           `json:"last_error,omitempty"`
 	ResumeParent     bool             `json:"resume_parent,omitempty"`
 	DeliveryStatus   string           `json:"delivery_status"`
+	ReportSeq        int64            `json:"report_seq,omitempty"`
+	WatermarkKey     string           `json:"watermark_key,omitempty"`
+	StatusCategory   string           `json:"status_category,omitempty"`
+	TaskReport       *TaskReport      `json:"task_report,omitempty"`
 	EffectiveBudget  *EffectiveBudget `json:"effective_budget,omitempty"`
 	AvailableActions []string         `json:"available_actions,omitempty"`
 }
@@ -500,6 +540,7 @@ type SessionSummary struct {
 	Depth           int              `json:"depth,omitempty"`
 	QueueJobID      string           `json:"queue_job_id,omitempty"`
 	EffectiveBudget *EffectiveBudget `json:"effective_budget,omitempty"`
+	TaskReport      *TaskReport      `json:"task_report,omitempty"`
 	GoalStatus      string           `json:"goal_status,omitempty"`
 	GoalMode        string           `json:"goal_mode,omitempty"`
 	GoalObjective   string           `json:"goal_objective,omitempty"`
@@ -567,5 +608,6 @@ type QueueJob struct {
 	StopReason       string           `json:"stop_reason,omitempty"`
 	LastError        string           `json:"last_error,omitempty"`
 	FinalText        string           `json:"final_text,omitempty"`
+	TaskReport       *TaskReport      `json:"task_report,omitempty"`
 	EffectiveBudget  *EffectiveBudget `json:"effective_budget,omitempty"`
 }
